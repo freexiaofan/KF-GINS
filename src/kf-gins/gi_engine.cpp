@@ -20,6 +20,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
+
 #include "common/earth.h"
 #include "common/rotation.h"
 
@@ -89,11 +91,52 @@ void GIEngine::initialize(const NavState &initstate, const NavState &initstate_s
     Cov_.block(SA_ID, SA_ID, 3, 3)   = imuerror_std.accscale.cwiseProduct(imuerror_std.accscale).asDiagonal();
 }
 
+void GIEngine::restartAfterImuGap(const Eigen::Vector3d &blh, const Eigen::Vector3d &blh_std, double timestamp) {
+
+    NavState state;
+    state.pos   = blh;
+    state.vel   = pvacur_.vel;
+    state.euler = pvacur_.att.euler;
+    // IMU零偏和比例因子是慢变量，空洞前的估计仍然可用，保留下来
+    // imu bias and scale are slowly varying, keep the estimates learned before the gap
+    state.imuerror = imuerror_;
+
+    NavState state_std = options_.initstate_std;
+    state_std.pos      = blh_std;
+
+    initialize(state, state_std);
+
+    timestamp_ = timestamp;
+
+    // 丢掉空洞前的IMU缓存，避免下一历元用跨空洞的两帧做机械编排
+    // drop the imudata cached before the gap, so the next epoch does not mechanize across it
+    imupre_ = IMU();
+    imucur_ = IMU();
+
+    // 空洞前缓存的GNSS已经过期，不要再用它更新
+    // the gnssdata cached before the gap is stale, do not use it for update
+    gnssdata_.isvalid = false;
+
+    // 静止检测滑窗里的IMU也跨越了空洞，清掉重新攒
+    // the detection window also spans the gap, clear it and refill
+    staticwindow_.clear();
+    isstatic_           = false;
+    gnssinnovationtime_ = -1e10;
+}
+
 void GIEngine::newImuProcess() {
 
     // 当前IMU时间作为系统当前状态时间,
     // set current IMU time as the current state time
     timestamp_ = imucur_.time;
+
+    // 静止检测。必须在insPropagation之前做，因为静止期要冻结不可观状态的系统噪声，
+    // 构造Qd时就要知道结果。用的是本历元还没补偿的原始IMU，零偏量级(约10 deg/h)远小于
+    // 检测阈值，不补偿不影响判断。
+    // detect static before insPropagation: freezing the system noise of the unobservable
+    // states needs the result while Qd is being built
+    bool laststatic = isstatic_;
+    isstatic_       = options_.staticopt.enable && detectStatic();
 
     // 如果GNSS有效，则将更新时间设置为GNSS时间
     // set update time as the gnss time if gnssdata is valid
@@ -142,6 +185,33 @@ void GIEngine::newImuProcess() {
         // propagate navigation state for the second half imudata
         pvapre_ = pvacur_;
         insPropagation(midimu, imucur_);
+    }
+
+    // 静止约束。刚进入静止时锁存当前航向作为ZIHR的参考
+    // static constraints; latch the current yaw as the ZIHR reference when a static interval begins
+    if (isstatic_ && !laststatic) {
+        staticyaw_  = pvacur_.att.euler[2];
+        statictime_ = timestamp_;
+        zihrtime_   = timestamp_;
+        std::cout << " - Static detected at " << std::fixed << std::setprecision(3) << timestamp_
+                  << " s, yaw locked at " << std::setprecision(3) << staticyaw_ * R2D << " deg" << std::endl;
+    } else if (!isstatic_ && laststatic) {
+        std::cout << " - Static released at " << std::fixed << std::setprecision(3) << timestamp_ << " s, lasted "
+                  << std::setprecision(3) << timestamp_ - statictime_ << " s" << std::endl;
+    }
+    if (isstatic_) {
+        staticUpdate();
+        stateFeedback();
+    }
+
+    // 非完整性约束。静止时不施加: 车体前向没有定义，静止交给上面那套ZUPT/ZARU/ZIHR。
+    // non-holonomic constraint; not applied while static, where the forward direction is undefined
+    // and the ZUPT/ZARU/ZIHR set above takes over
+    if (options_.nhcopt.enable && !isstatic_ && pvacur_.vel.norm() > options_.nhcopt.min_speed &&
+        (timestamp_ - nhctime_) >= options_.nhcopt.interval) {
+        nhctime_ = timestamp_;
+        nhcUpdate();
+        stateFeedback();
     }
 
     // 检查协方差矩阵对角线元素
@@ -291,9 +361,27 @@ void GIEngine::insPropagation(IMU &imupre, IMU &imucur) {
     Phi.setIdentity();
     Phi = Phi + F * imucur.dt;
 
+    // 静止期冻结不可观状态: 把对应的系统噪声置零，不让它们随机游走。
+    // 静止时角速度为零、比力只有重力，比例因子完全没有激励，一旦让它们带着满量的噪声传播，
+    // 每次停车都会攒进一段虚假的比例因子，起步后再污染姿态。
+    // freeze the unobservable states while static by zeroing their system noise: with zero
+    // angular rate and gravity-only specific force the scale factors get no excitation at all,
+    // and letting them propagate with full noise accumulates garbage over every stop
+    Eigen::MatrixXd Qc = Qc_;
+    if (isstatic_) {
+        if (options_.staticopt.freeze_scale) {
+            Qc.block(SGSTD_ID, SGSTD_ID, 3, 3).setZero();
+            Qc.block(SASTD_ID, SASTD_ID, 3, 3).setZero();
+        }
+        if (options_.staticopt.freeze_bias) {
+            Qc.block(BGSTD_ID, BGSTD_ID, 3, 3).setZero();
+            Qc.block(BASTD_ID, BASTD_ID, 3, 3).setZero();
+        }
+    }
+
     // 计算系统传播噪声
     // compute system propagation noise
-    Qd = G * Qc_ * G.transpose() * imucur.dt;
+    Qd = G * Qc * G.transpose() * imucur.dt;
     Qd = (Phi * Qd * Phi.transpose() + Qd) / 2;
 
     // EKF预测传播系统协方差和系统误差状态
@@ -324,6 +412,11 @@ void GIEngine::gnssUpdate(GNSS &gnssdata) {
     H_gnsspos.block(0, P_ID, 3, 3)   = Eigen::Matrix3d::Identity();
     H_gnsspos.block(0, PHI_ID, 3, 3) = Rotation::skewSymmetric(pvacur_.att.cbn * options_.antlever);
 
+    // 记录位置新息，静止约束用它作为ZUPT的准入条件
+    // keep the position innovation, the static constraints use it as the ZUPT admission test
+    gnssinnovation_     = dz.norm();
+    gnssinnovationtime_ = gnssdata.time;
+
     // 位置观测噪声阵
     // construct measurement noise matrix
     Eigen::MatrixXd R_gnsspos;
@@ -336,6 +429,234 @@ void GIEngine::gnssUpdate(GNSS &gnssdata) {
     // GNSS更新之后设置为不可用
     // Set GNSS invalid after update
     gnssdata.isvalid = false;
+}
+
+void GIEngine::nhcUpdate() {
+
+    const auto &opt = options_.nhcopt;
+
+    // 把速度估计旋到车体系，取横向(体y)和垂向(体z)两个分量作为观测
+    // rotate the velocity estimate into the vehicle frame; the lateral (body y) and vertical
+    // (body z) components are the measurements
+    Eigen::Matrix3d cnb = pvacur_.att.cbn.transpose();
+    Eigen::Vector3d v_b = cnb * pvacur_.vel;
+
+    // 观测模型: v_b = Cnb * v_n。对误差状态求导，速度误差和失准角都进来:
+    //   v_b_hat - v_b_true = Cnb*dv - Cnb*[v_n x]*phi
+    // 失准角那一项是这个约束能压住航向的根本原因 —— 航向错了速度就不指向车头，
+    // 横向分量随之不为零。只有速度观测(或只有位置观测)时航向是弱可观的，
+    // 加上"速度必须沿车头"这条信息之后就变强了。
+    // measurement model v_b = Cnb * v_n. Differentiating w.r.t. the error states brings in both the
+    // velocity error and the misalignment:  v_b_hat - v_b_true = Cnb*dv - Cnb*[v_n x]*phi
+    // That misalignment term is exactly why this constraint bounds the heading: a wrong heading
+    // means the velocity does not point along the vehicle's forward axis, so the lateral component
+    // stops being zero.
+    Eigen::Matrix3d h_v   = cnb;
+    Eigen::Matrix3d h_phi = -cnb * Rotation::skewSymmetric(pvacur_.vel);
+
+    // 前向速度不约束(那是真实车速，没有先验)。垂向是否约束看 use_vertical，见其说明。
+    // the forward component is the actual speed and is not constrained; the vertical is optional
+    int rows = opt.use_vertical ? 2 : 1;
+    Eigen::MatrixXd dz(rows, 1), H(rows, Cov_.rows()), R(rows, rows);
+    dz.setZero();
+    H.setZero();
+    R.setZero();
+
+    for (int row = 0; row < rows; row++) {
+        int axis                   = row + 1; // 体y(横向), 体z(垂向)
+        dz(row, 0)                 = v_b[axis];
+        H.block(row, V_ID, 1, 3)   = h_v.row(axis);
+        H.block(row, PHI_ID, 1, 3) = h_phi.row(axis);
+    }
+
+    // IMU不在车辆转动中心上时，转动会在IMU处产生真实的横向/垂向速度 omega*lever，这不是约束
+    // 被违反，而是约束本身在这个位置不成立。把它折进观测噪声，转得越急越不信这条观测。
+    //   横向: 偏航角速度 wz * lever  (转弯)
+    //   垂向: 俯仰角速度 wy * lever  (上下坡的坡度变化)
+    // 垂向这一项很关键: 海底隧道先下坡再上坡，不补偿的话垂向约束会把高程拽偏
+    // (实测隧道末端高程误差 +0.04 m -> +2.94 m)。
+    // off-centre mounting produces a genuine lateral/vertical velocity omega*lever at the IMU:
+    // the constraint simply does not hold there. Fold it into the noise so the harder the rotation,
+    // the less the measurement is trusted. Lateral uses the yaw rate (cornering), vertical uses the
+    // pitch rate (grade changes). The vertical term matters: the harbour tunnel descends and then
+    // climbs, and without it the vertical constraint drags the height off (measured: tunnel-exit
+    // height error +0.04 m -> +2.94 m).
+    Eigen::Vector3d omega = imucur_.dt > 0 ? Eigen::Vector3d(imucur_.dtheta / imucur_.dt)
+                                           : Eigen::Vector3d::Zero();
+    double lat_extra = opt.lever * omega[2];
+    R(0, 0)          = opt.std[0] * opt.std[0] + lat_extra * lat_extra;
+    if (opt.use_vertical) {
+        double ver_extra = opt.lever * omega[1];
+        R(1, 1)          = opt.std[1] * opt.std[1] + ver_extra * ver_extra;
+    }
+
+    EKFUpdate(dz, H, R);
+}
+
+bool GIEngine::detectStatic() {
+
+    const auto &opt = options_.staticopt;
+
+    // 维护滑窗
+    // maintain the sliding window
+    staticwindow_.push_back(imucur_);
+    while (!staticwindow_.empty() && imucur_.time - staticwindow_.front().time > opt.window) {
+        staticwindow_.pop_front();
+    }
+
+    // 窗口还没攒够(启动阶段、或刚经历IMU空洞清过窗)，宁可漏检不可误检
+    // window not filled yet (startup, or just cleared after an IMU gap); prefer a miss over a false alarm
+    if (staticwindow_.size() < 2 || staticwindow_.back().time - staticwindow_.front().time < opt.window / 2) {
+        return false;
+    }
+
+    // 窗内角速度均值，以及比力模的均值和标准差
+    // mean angular rate, and mean/std of the specific force magnitude over the window
+    Eigen::Vector3d omega_sum = Eigen::Vector3d::Zero();
+    double f_sum = 0, f2_sum = 0;
+    int count = 0;
+    for (const auto &imu : staticwindow_) {
+        if (imu.dt <= 0) {
+            continue;
+        }
+        omega_sum += imu.dtheta / imu.dt;
+        double f = (imu.dvel / imu.dt).norm();
+        f_sum += f;
+        f2_sum += f * f;
+        count++;
+    }
+    if (count < 2) {
+        return false;
+    }
+
+    double omega_norm = (omega_sum / count).norm();
+    double f_mean     = f_sum / count;
+    double f_std      = sqrt(std::max(f2_sum / count - f_mean * f_mean, 0.0));
+
+    // 滞回: 已经判静止时用放宽的IMU阈值退出。否则统计量在阈值附近抖动会让状态反复进出静止，
+    // ZIHR的参考航向被反复重锁，约束就白加了。
+    // hysteresis: once static, use relaxed IMU thresholds to leave. Otherwise statistics hovering
+    // around the threshold flip the state back and forth and the ZIHR reference yaw keeps being
+    // re-latched, defeating the constraint.
+    double scale = isstatic_ ? opt.hysteresis : 1.0;
+
+    if (!(omega_norm < opt.gyr_threshold * scale) || !(f_std < opt.acc_threshold * scale)) {
+        return false;
+    }
+
+    // 速度门限。ZUPT生效后这一项会被压住、对退出基本是瞎的，所以它主要起"进入"时排除蠕行
+    // 和匀速直线行驶的作用; ZUPT自身的准入由staticUpdate里的GNSS背书条件把关。
+    // velocity gate. Once ZUPT is active this goes blind, so its real job is rejecting creeping and
+    // constant-speed driving when ENTERING; ZUPT's own admission is handled by the GNSS endorsement
+    // test in staticUpdate.
+    return pvacur_.vel.norm() < opt.vel_threshold;
+}
+
+void GIEngine::staticUpdate() {
+
+    const auto &opt = options_.staticopt;
+
+    // ZIHR的参考航向在整个静止段是同一个值，逐历元施加等于反复利用同一条信息，会把航向
+    // 协方差压得虚低、起步后反而拉不回来，所以按间隔降频施加
+    // the ZIHR reference is constant over the static interval, applying it every epoch reuses
+    // the same information and drives the heading covariance unrealistically low
+    bool use_zihr = (timestamp_ - zihrtime_) >= opt.zihr_interval;
+    if (use_zihr) {
+        zihrtime_ = timestamp_;
+    }
+
+    // ZUPT的准入条件: 必须有一个足够新、位置新息足够小的GNSS历元背书。三项约束里只有ZUPT
+    // 能把位置拖住，而起步在这套硬件上探测不快(详见StaticOptions里的说明)，所以给它单独设闸，
+    // 把"起步没及时判出来"的代价限制在 zupt_timeout 之内。
+    // ZUPT admission: it needs a fresh enough GNSS epoch with a small enough position innovation to
+    // endorse it. Of the three constraints only ZUPT can drag the position, and move-off cannot be
+    // detected quickly on this hardware (see StaticOptions), so it gets its own gate to bound the
+    // cost of a missed move-off to zupt_timeout.
+    bool use_zupt = (timestamp_ - gnssinnovationtime_ < opt.zupt_timeout) && (gnssinnovation_ < opt.pos_threshold);
+
+    // 组合观测: 3行ZARU (+ 3行ZUPT) (+ 1行ZIHR)
+    // stacked measurement: 3 rows ZARU (+ 3 rows ZUPT) (+ 1 row ZIHR)
+    int rows = 3 + (use_zupt ? 3 : 0) + (use_zihr ? 1 : 0);
+    Eigen::MatrixXd dz(rows, 1), H(rows, Cov_.rows()), R(rows, rows);
+    dz.setZero();
+    H.setZero();
+    R.setZero();
+    int row = 3; // ZARU固定占前3行，后续观测从这里往下排 / ZARU takes rows 0..2
+
+    // ---- ZARU: 静止时陀螺只应敏感地球自转在载体系的投影，残差就是陀螺零偏 ----
+    // ---- ZARU: while static the gyro only senses the earth rotation, the residual is the bias ----
+    // imucur_已经在insPropagation里补偿过零偏和比例因子，dtheta/dt就是补偿后的角速度估计
+    // imucur_ has been compensated inside insPropagation, so dtheta/dt is the compensated rate
+    Eigen::Vector3d omega = imucur_.dtheta / imucur_.dt;
+    Eigen::Vector3d wie_n(WGS84_WIE * cos(pvacur_.pos[0]), 0, -WGS84_WIE * sin(pvacur_.pos[0]));
+
+    // 注意符号: KF-GINS里位置/速度/姿态误差状态是"估计-真值"，而IMU零偏和比例因子误差状态
+    // 是"真值-估计"(看stateFeedback里零偏用+=、位置速度用-=, 以及F(V,BA)=+Cbn)，
+    // 所以零偏项取正号: dz = omega_hat - Cnb*wie_n ≈ (bg_true - bg_hat)
+    // NOTE on signs: in KF-GINS the position/velocity/attitude error states are
+    // (estimate - truth) while the imu bias/scale error states are (truth - estimate) -- see the
+    // '+=' for biases against the '-=' for position/velocity in stateFeedback, and F(V,BA)=+Cbn.
+    // Hence the positive sign on the bias term.
+    dz.block(0, 0, 3, 1)    = omega - pvacur_.att.cbn.transpose() * wie_n;
+    H.block(0, BG_ID, 3, 3) = Eigen::Matrix3d::Identity();
+    R.block(0, 0, 3, 3)     = opt.zaru_std.cwiseProduct(opt.zaru_std).asDiagonal();
+
+    // 这里故意只观测陀螺零偏，不写失准角项和比例因子项:
+    //  - 失准角项本该是 Cnb*[wie_n x]。但地球自转 7.3e-5 rad/s 比这颗MEMS单历元陀螺噪声
+    //    7e-4 rad/s 还小一个量级，算出来的增益 P_phi*H_phi/R 约0.11 却不可忽略，等于让滤波器
+    //    拿MEMS做罗经对准，实测把航向随机游走推大一倍多。这个量级的IMU对准不了，必须去掉。
+    //  - 比例因子项本该是 diag(omega)。静止时omega就是陀螺白噪声本身，用它构造H会让H和dz的
+    //    噪声完全相关，滤波器把噪声"解释"成比例因子，实测冲到1e5 ppm。静止时比例因子完全
+    //    不可观，正确做法是不观测(并按freeze_scale冻结其系统噪声)。
+    // Deliberately only the gyro bias is observed here:
+    //  - the misalignment term would be Cnb*[wie_n x], but the earth rate 7.3e-5 rad/s is an order
+    //    of magnitude BELOW this MEMS' single-epoch gyro noise of 7e-4 rad/s, while the resulting
+    //    gain P_phi*H_phi/R ~ 0.11 is not negligible. That is gyrocompassing with a MEMS; measured
+    //    to more than double the heading random walk. This grade of IMU cannot align, drop it.
+    //  - the scale term would be diag(omega), but while static omega IS the gyro white noise, so
+    //    H becomes perfectly correlated with the noise in dz and the filter "explains" that noise
+    //    as a scale factor -- measured to run away to 1e5 ppm. Scale factors are unobservable
+    //    while static; do not observe them (freeze their system noise via freeze_scale instead).
+
+    // ---- ZUPT: 静止时载体速度为零 ----
+    // ---- ZUPT: the carrier velocity is zero while static ----
+    // 误差状态定义为 dx = 估计值 - 真值, 所以新息就是速度估计本身
+    // the error state is defined as dx = estimate - truth, so the innovation is the estimate itself
+    if (use_zupt) {
+        dz.block(row, 0, 3, 1)   = pvacur_.vel;
+        H.block(row, V_ID, 3, 3) = Eigen::Matrix3d::Identity();
+        R.block(row, row, 3, 3)  = opt.zupt_std.cwiseProduct(opt.zupt_std).asDiagonal();
+        row += 3;
+    }
+
+    // ---- ZIHR: 静止期间航向不应变化 ----
+    // ---- ZIHR: the heading must not change during the static interval ----
+    if (use_zihr) {
+        double yaw   = pvacur_.att.euler[2];
+        double pitch = pvacur_.att.euler[1];
+
+        double dyaw = yaw - staticyaw_;
+        if (dyaw > M_PI) {
+            dyaw -= 2 * M_PI;
+        } else if (dyaw < -M_PI) {
+            dyaw += 2 * M_PI;
+        }
+
+        // 航向角误差与phi角误差的关系: dyaw = -phi_D - tan(pitch) * (cos(yaw)*phi_N + sin(yaw)*phi_E)
+        // 由 yaw = atan2(Cbn(1,0), Cbn(0,0)) 和 Cbn_hat = (I - [phi x]) * Cbn 推得
+        // relation between the yaw error and the phi-angle error, derived from
+        // yaw = atan2(Cbn(1,0), Cbn(0,0)) and Cbn_hat = (I - [phi x]) * Cbn
+        double tanpitch = tan(std::max(std::min(pitch, 80 * D2R), -80 * D2R));
+
+        dz(row, 0)         = dyaw;
+        H(row, PHI_ID + 0) = -tanpitch * cos(yaw);
+        H(row, PHI_ID + 1) = -tanpitch * sin(yaw);
+        H(row, PHI_ID + 2) = -1.0;
+        R(row, row)        = opt.zihr_std * opt.zihr_std;
+        row += 1;
+    }
+
+    EKFUpdate(dz, H, R);
 }
 
 int GIEngine::isToUpdate(double imutime1, double imutime2, double updatetime) const {

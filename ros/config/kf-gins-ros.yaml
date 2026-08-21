@@ -1,0 +1,85 @@
+# ============================================================================
+# KF-GINS ROS 节点的滤波配置
+#
+# 和离线版本用的是同一个解析器(src/kf-gins/gins_config.h), 语义完全一致, 所以你已经
+# 调好的 dataset/xxx/kf-gins.yaml 可以直接拿来用。差别只有:
+#   * imupath / gnsspath / outputpath / starttime / endtime 在线跑用不到, 忽略即可
+#   * initpos / initvel / initatt 只在 align_mode:=config 时才被使用; 默认的
+#     align_mode:=motion 会用第一个 GNSS 和运动方向自己算初始状态
+#
+# the ROS node reuses the offline parser (src/kf-gins/gins_config.h), so a yaml you already
+# tuned for the offline binary works here unchanged. Only the file paths and the processing
+# interval are ignored, and initpos/initvel/initatt matter only when align_mode is 'config'.
+# ============================================================================
+
+# IMU原始数据频率 [Hz]，在线跑只用来给第一帧兜底
+# IMU data rate [Hz]
+imudatarate: 200
+
+# 初始状态。align_mode:=config 时按这里初始化; align_mode:=static 时只用 initatt 的航向;
+# align_mode:=motion(默认) 时这三项都只作为兜底
+# initial state; only used verbatim when align_mode is 'config'
+initpos: [ 30.5, 114, 20 ]   # 纬度 经度 高程 [deg, deg, m]
+initvel: [ 0.0, 0.0, 0.0 ]   # 北 东 地 [m/s]
+initatt: [ 0.0, 0.0, 0.0 ]   # 横滚 俯仰 航向 [deg]
+
+# 初始IMU零偏和比例因子, IMU的三个轴(前、右、下)
+initgyrbias: [ 0, 0, 0 ]    # [deg/h]
+initaccbias: [ 0, 0, 0 ]    # [mGal]
+initgyrscale: [ 0, 0, 0 ]   # [ppm]
+initaccscale: [ 0, 0, 0 ]   # [ppm]
+
+# 初始状态标准差。位置那一项在 motion/static 对齐下会被第一个 GNSS 的标准差覆盖，
+# 航向会被 ~align_yaw_std 覆盖(差分速度定的航向没有 yaml 里手填的那么准)
+initposstd: [ 1.0, 1.0, 2.0 ]     # 北 东 地 [m]
+initvelstd: [ 0.5, 0.5, 0.5 ]     # 北 东 地 [m/s]
+initattstd: [ 1.0, 1.0, 10.0 ]    # 横滚 俯仰 航向 [deg]
+
+# IMU噪声建模参数, IMU的三个轴
+# 注意: 这几项不要按实测的Allan方差往小改。实测过两套硬件, 把参数收紧到真值(比默认小
+# 1~2个数量级)反而让结果变差 —— 这套参数同时在吸收时间戳抖动、杆臂误差、安装角误差,
+# 不只是敏感器噪声。
+imunoise:
+  arw: [0.24, 0.24, 0.24]          # [deg/sqrt(hr)]
+  vrw: [0.24, 0.24, 0.24]          # [m/s/sqrt(hr)]
+  gbstd: [50.0, 50.0, 50.0]        # [deg/hr]
+  abstd: [250.0, 250.0, 250.0]     # [mGal]
+  gsstd: [1000.0, 1000.0, 1000.0]  # [ppm]
+  asstd: [1000.0, 1000.0, 1000.0]  # [ppm]
+  corrtime: 1.0                    # [hr]
+
+# GNSS天线相位中心在IMU坐标系(前右下)下的位置 [m]
+# 这一项填错等于给位置观测加一个常值偏差, 装车之后量一下, 别留 [0,0,0]
+antlever: [ 0.0, 1.50, 0.0 ]
+
+# IMU丢数判定阈值 [s]。超过该间隔认为IMU有空洞, 该历元跳过不滤波并用GNSS重启滤波器
+imumaxgap: 0.1
+
+# 静止约束(ZUPT/ZARU/ZIHR + 静止期冻结不可观状态)总开关
+static_log: true
+
+# 静止约束细项, 整块可以省略, 省略则用代码里的默认值(下面列的就是默认值)
+staticconstraint:
+  window: 1.0            # 滑窗时长 [s]
+  gyrthreshold: 0.10     # 窗内平均角速度模阈值 [deg/s]
+  accthreshold: 0.04     # 窗内比力模标准差阈值 [m/s^2]
+  velthreshold: 0.10     # 进入静止的速度门限 [m/s]
+  posthreshold: 0.03     # ZUPT 准入: GNSS 位置新息阈值 [m]
+  zupttimeout: 0.15      # ZUPT 准入: 背书 GNSS 历元的最大年龄 [s]
+  hysteresis: 1.5        # 退出时 IMU 两项阈值的放宽倍数
+  zuptstd: [0.02, 0.02, 0.02]   # 零速观测标准差 [m/s]
+  zarustd: [0.05, 0.05, 0.05]   # 零角速率观测标准差 [deg/s]
+  zihrstd: 0.5                  # 零积分航向观测标准差 [deg]
+  zihrinterval: 1.0             # ZIHR 施加间隔 [s]
+  freezescale: true             # 静止期冻结比例因子
+  freezebias: false             # 静止期不冻结零偏
+
+# 非完整性约束(车体系横向/垂向速度为零)总开关。GNSS长时间失锁时收益最大
+nhc: false
+
+nhcoptions:
+  std: [0.20, 0.50]      # 横向、垂向速度观测标准差 [m/s]
+  usevertical: false     # 是否同时约束垂向速度; 有坡度变化的路段会把高程拽偏, 默认关
+  lever: 1.5             # IMU 到瞬时转动中心(约后轴中心)的纵向距离 [m]
+  minspeed: 2.0          # 低于该速度不施加 [m/s]
+  interval: 0.1          # 施加间隔 [s]

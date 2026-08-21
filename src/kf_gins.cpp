@@ -22,8 +22,11 @@
 
 #include <Eigen/Dense>
 #include <absl/time/clock.h>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <utility>
 #include <yaml-cpp/yaml.h>
 
 #include "common/angle.h"
@@ -32,10 +35,67 @@
 #include "fileio/imufileloader.h"
 
 #include "kf-gins/gi_engine.h"
+#include "kf-gins/gins_config.h"
 
-bool loadConfig(YAML::Node &config, GINSOptions &options);
 void writeNavResult(double time, NavState &navstate, FileSaver &navfile, FileSaver &imuerrfile);
 void writeSTD(double time, Eigen::MatrixXd &cov, FileSaver &stdfile);
+
+// ============================================================================
+// 临时开关: IMU 的 x/y 轴对调
+// 部分车辆(如 Apollo 采集的 WL_CG7797)的 /apollo/sensor/gnss/imu 实际是 右-前-下,
+// 而 KF-GINS 要求 前-右-下, 需要把角增量和速度增量的 x/y 同时对调。
+// 在配置文件里加一行 imuswapxy: true 即可开启, 不写则默认 false(不改数据)。
+// 注意加计和陀螺必须一起换, 只换一路会让两个敏感器的三轴成为镜像关系。
+// ============================================================================
+static bool g_imu_swap_xy = false;
+
+static inline void swapImuXY(IMU &imu) {
+    if (!g_imu_swap_xy) {
+        return;
+    }
+    std::swap(imu.dtheta[0], imu.dtheta[1]);
+    std::swap(imu.dvel[0], imu.dvel[1]);
+}
+
+// ============================================================================
+// GNSS 抽稀。配置文件里 gnssinterval 大于0时，每 gnssinterval 秒只往滤波器里送一个
+// GNSS 历元，用来在同一份数据上模拟低频GNSS(例如把10 Hz的 Apollo best_pose 抽成 1 Hz)。
+// 这样才能看出静止约束、惯导递推、零偏估计在GNSS变稀之后的真实价值 —— GNSS 又密又准时
+// 位置全靠GNSS钉着，任何惯导侧的改进都看不出差别。
+// 不写或 <=0 表示不抽稀，用原始全部历元。
+//
+// 判据用"时间戳落在哪个 interval 长的区间"，每个区间只留第一个历元。
+// 不用"距上一个保留历元是否够远"是因为原始历元间隔本身不均匀(这份数据 0.090~0.100 s
+// 跳动)，那种写法每步都会多攒一点余量，累积下来实际频率达不到设定值。
+// ============================================================================
+static double g_gnss_interval  = 0;
+static long long g_gnss_lastbin = std::numeric_limits<long long>::min();
+static int g_gnss_kept = 0, g_gnss_dropped = 0;
+
+// 读取下一个通过抽稀的GNSS历元。文件读完时直接返回，由调用方原有的 isEof() 负责收尾
+// read the next GNSS epoch that passes decimation; at EOF just return and let the caller's
+// existing isEof() check take over
+static GNSS nextGnss(GnssFileLoader &gnssfile) {
+    while (true) {
+        GNSS gnss = gnssfile.next();
+
+        if (gnssfile.isEof()) {
+            return gnss;
+        }
+        if (g_gnss_interval <= 0) {
+            g_gnss_kept++;
+            return gnss;
+        }
+
+        auto bin = static_cast<long long>(std::floor(gnss.time / g_gnss_interval));
+        if (bin != g_gnss_lastbin) {
+            g_gnss_lastbin = bin;
+            g_gnss_kept++;
+            return gnss;
+        }
+        g_gnss_dropped++;
+    }
+}
 
 int main(int argc, char *argv[]) {
 
@@ -50,18 +110,23 @@ int main(int argc, char *argv[]) {
     // 加载配置文件
     // load configuration file
     YAML::Node config;
+    // 这里要接住 std::exception 而不只是 YAML::Exception: 传进来的路径是目录时，
+    // YAML::LoadFile 抛的是 std::ios_base::failure，只接 YAML::Exception 会漏掉、直接 abort
+    // catch std::exception rather than only YAML::Exception: when the given path is a directory,
+    // YAML::LoadFile throws std::ios_base::failure, which would otherwise escape and abort
     try {
         config = YAML::LoadFile(argv[1]);
-    } catch (YAML::Exception &exception) {
-        std::cout << "Failed to read configuration file. Please check the path and format of the configuration file!"
-                  << std::endl;
+    } catch (std::exception &exception) {
+        std::cout << "Failed to read configuration file '" << argv[1] << "': " << exception.what() << std::endl;
+        std::cout << "Please check the path and format of the configuration file "
+                  << "(the path must point to the .yaml file itself, not to the folder containing it)." << std::endl;
         return -1;
     }
 
     // 读取配置参数到GINSOptioins中，并构造GIEngine
     // load configuration parameters to GINSOptioins
     GINSOptions options;
-    if (!loadConfig(config, options)) {
+    if (!loadGinsOptions(config, options)) {
         std::cout << "Error occurs in the configuration file!" << std::endl;
         return -1;
     }
@@ -91,6 +156,41 @@ int main(int argc, char *argv[]) {
         std::cout << "Failed when loading configuration. Please check the data length, data rate, and the process time!"
                   << std::endl;
         return -1;
+    }
+
+    // IMU x/y轴对调开关，配置文件里没写则默认不对调
+    // optional switch to swap IMU x/y axes, default false if not configured
+    try {
+        g_imu_swap_xy = config["imuswapxy"].as<bool>();
+    } catch (YAML::Exception &exception) {
+        g_imu_swap_xy = false;
+    }
+    if (g_imu_swap_xy) {
+        std::cout << " - IMU x/y axes will be SWAPPED (imuswapxy: true)" << std::endl;
+    }
+
+    // IMU丢数判定阈值。超过该间隔认为IMU有空洞，该历元跳过不滤波并重启滤波器。
+    // 默认 0.1 s，与 ImuFileLoader 里"dt >= 0.1 就改用标称采样间隔"的阈值保持一致，
+    // 因为正是从那里开始 dt 不再可信。
+    // IMU data gap threshold; beyond it the epoch is skipped and the filter is restarted.
+    double imumaxgap = 0.1;
+    try {
+        imumaxgap = config["imumaxgap"].as<double>();
+    } catch (YAML::Exception &exception) {
+        imumaxgap = 0.1;
+    }
+    std::cout << " - IMU gap threshold: " << imumaxgap << " s (epochs beyond it are skipped)" << std::endl;
+
+    // GNSS抽稀间隔，不写或<=0则不抽稀
+    // GNSS decimation interval, absent or <=0 means no decimation
+    try {
+        g_gnss_interval = config["gnssinterval"].as<double>();
+    } catch (YAML::Exception &exception) {
+        g_gnss_interval = 0;
+    }
+    if (g_gnss_interval > 0) {
+        std::cout << " - GNSS decimated to " << 1.0 / g_gnss_interval << " Hz (gnssinterval: " << g_gnss_interval
+                  << " s)" << std::endl;
     }
 
     // 加载GNSS文件和IMU文件
@@ -134,11 +234,12 @@ int main(int argc, char *argv[]) {
     IMU imu_cur;
     do {
         imu_cur = imufile.next();
+        swapImuXY(imu_cur);
     } while (imu_cur.time < starttime);
 
     GNSS gnss;
     do {
-        gnss = gnssfile.next();
+        gnss = nextGnss(gnssfile);
     } while (gnss.time <= starttime);
 
     // 添加IMU数据到GIEngine中，补偿IMU误差
@@ -160,20 +261,72 @@ int main(int argc, char *argv[]) {
     int percent = 0, lastpercent = 0;
     double interval = endtime - starttime;
 
+    // IMU空洞统计，以及用于内插重启位置的上一个GNSS历元
+    // IMU gap statistics, and the previous GNSS epoch used to interpolate the restart position
+    double imu_pre_time = imu_cur.time;
+    int gap_count       = 0;
+    double gap_total    = 0;
+    GNSS gnss_pre       = gnss;
+
     while (true) {
         // 当前IMU状态时间新于GNSS时间时，读取并添加新的GNSS数据到GIEngine
         // load new gnssdata when current state time is newer than GNSS time and add it to GIEngine
         if (gnss.time < imu_cur.time && !gnssfile.isEof()) {
-            gnss = gnssfile.next();
+            gnss_pre = gnss;
+            gnss     = nextGnss(gnssfile);
             giengine.addGnssData(gnss);
         }
 
         // 读取并添加新的IMU数据到GIEngine
         // load new imudata and add it to GIEngine
         imu_cur = imufile.next();
+        swapImuXY(imu_cur);
         if (imu_cur.time > endtime || imufile.isEof()) {
             break;
         }
+
+        // IMU丢数：空洞期间没有角增量/速度增量，机械编排无从下手。硬撑过去的话状态会
+        // 落后(落后量约等于车速 x 空洞时长)，随后被GNSS猛拽回来，在轨迹上留下米级尖峰。
+        // 这里直接跳过该历元不滤波，并用空洞结束时刻的GNSS位置重启滤波器。
+        // IMU data gap: skip this epoch without filtering and restart the filter from GNSS.
+        if (imu_cur.time - imu_pre_time > imumaxgap) {
+            double gap = imu_cur.time - imu_pre_time;
+
+            // 把GNSS推进到空洞结束时刻之后，用前后两个历元内插出重启位置
+            // advance GNSS past the gap end, then interpolate the restart position
+            while (gnss.time < imu_cur.time && !gnssfile.isEof()) {
+                gnss_pre = gnss;
+                gnss     = nextGnss(gnssfile);
+            }
+
+            Eigen::Vector3d blh, blhstd;
+            if (gnss_pre.time <= imu_cur.time && gnss.time > gnss_pre.time && gnss.time >= imu_cur.time) {
+                double lamda = (imu_cur.time - gnss_pre.time) / (gnss.time - gnss_pre.time);
+                blh          = gnss_pre.blh + lamda * (gnss.blh - gnss_pre.blh);
+                blhstd       = gnss_pre.std + lamda * (gnss.std - gnss_pre.std);
+            } else {
+                // GNSS也没有覆盖到该时刻(例如文件已到末尾)，位置只能沿用空洞前的估计
+                // GNSS does not cover this epoch, fall back to the pre-gap position estimate
+                blh    = giengine.getNavState().pos;
+                blhstd = options.initstate_std.pos;
+            }
+
+            giengine.restartAfterImuGap(blh, blhstd, imu_cur.time);
+
+            // 只把当前IMU压入缓存供下一历元当作上一时刻使用，本历元不滤波、不输出
+            // only cache the current imudata as the previous epoch; no filtering, no output here
+            giengine.addImuData(imu_cur, true);
+
+            imu_pre_time = imu_cur.time;
+            gap_count++;
+            gap_total += gap;
+            std::cout << " - IMU gap " << std::fixed << std::setprecision(3) << gap << " s at "
+                      << std::setprecision(3) << imu_cur.time << " s, epoch skipped and filter restarted"
+                      << std::endl;
+            continue;
+        }
+        imu_pre_time = imu_cur.time;
+
         giengine.addImuData(imu_cur);
 
         // 处理新的IMU数据
@@ -213,151 +366,17 @@ int main(int argc, char *argv[]) {
     auto te = absl::Now();
     std::cout << std::endl << std::endl << "KF-GINS Process Finish! ";
     std::cout << "From " << starttime << " s to " << endtime << " s, total " << interval << " s!" << std::endl;
+    if (gap_count) {
+        std::cout << "Skipped " << gap_count << " IMU gap(s), " << std::fixed << std::setprecision(3) << gap_total
+                  << " s in total" << std::endl;
+    }
+    if (g_gnss_interval > 0) {
+        std::cout << "GNSS decimation: kept " << g_gnss_kept << ", dropped " << g_gnss_dropped << ", effective rate "
+                  << std::fixed << std::setprecision(3) << g_gnss_kept / interval << " Hz" << std::endl;
+    }
     std::cout << "Cost " << absl::ToDoubleSeconds(te - ts) << " s in total" << std::endl;
 
     return 0;
-}
-
-/**
- * @brief 从配置文件中读取GIEngine相关的初始状态，并转换为标准单位
- *        Load initial states of GIEngine from configuration file and convert them to standard units
- * */
-bool loadConfig(YAML::Node &config, GINSOptions &options) {
-
-    // 读取初始位置(纬度 经度 高程)、(北向速度 东向速度 垂向速度)、姿态(欧拉角，ZYX旋转顺序, 横滚角、俯仰角、航向角)
-    // load initial position(latitude longitude altitude)
-    //              velocity(speeds in the directions of north, east and down)
-    //              attitude(euler angle, ZYX, roll, pitch and yaw)
-    std::vector<double> vec1, vec2, vec3, vec4, vec5, vec6;
-    try {
-        vec1 = config["initpos"].as<std::vector<double>>();
-        vec2 = config["initvel"].as<std::vector<double>>();
-        vec3 = config["initatt"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        std::cout << "Failed when loading configuration. Please check initial position, velocity, and attitude!"
-                  << std::endl;
-        return false;
-    }
-    for (int i = 0; i < 3; i++) {
-        options.initstate.pos[i]   = vec1[i] * D2R;
-        options.initstate.vel[i]   = vec2[i];
-        options.initstate.euler[i] = vec3[i] * D2R;
-    }
-    options.initstate.pos[2] *= R2D;
-
-    // 读取IMU误差初始值(零偏和比例因子)
-    // load initial imu error (bias and scale factor)
-    try {
-        vec1 = config["initgyrbias"].as<std::vector<double>>();
-        vec2 = config["initaccbias"].as<std::vector<double>>();
-        vec3 = config["initgyrscale"].as<std::vector<double>>();
-        vec4 = config["initaccscale"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        std::cout << "Failed when loading configuration. Please check initial IMU error!" << std::endl;
-        return false;
-    }
-    for (int i = 0; i < 3; i++) {
-        options.initstate.imuerror.gyrbias[i]  = vec1[i] * D2R / 3600.0;
-        options.initstate.imuerror.accbias[i]  = vec2[i] * 1e-5;
-        options.initstate.imuerror.gyrscale[i] = vec3[i] * 1e-6;
-        options.initstate.imuerror.accscale[i] = vec4[i] * 1e-6;
-    }
-
-    // 读取初始位置、速度、姿态(欧拉角)的标准差
-    // load initial position std, velocity std and attitude(euler angle) std
-    try {
-        vec1 = config["initposstd"].as<std::vector<double>>();
-        vec2 = config["initvelstd"].as<std::vector<double>>();
-        vec3 = config["initattstd"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        std::cout << "Failed when loading configuration. Please check initial std of position, velocity, and attitude!"
-                  << std::endl;
-        return false;
-    }
-    for (int i = 0; i < 3; i++) {
-        options.initstate_std.pos[i]   = vec1[i];
-        options.initstate_std.vel[i]   = vec2[i];
-        options.initstate_std.euler[i] = vec3[i] * D2R;
-    }
-
-    // 读取IMU噪声参数
-    // load imu noise parameters
-    try {
-        vec1 = config["imunoise"]["arw"].as<std::vector<double>>();
-        vec2 = config["imunoise"]["vrw"].as<std::vector<double>>();
-        vec3 = config["imunoise"]["gbstd"].as<std::vector<double>>();
-        vec4 = config["imunoise"]["abstd"].as<std::vector<double>>();
-        vec5 = config["imunoise"]["gsstd"].as<std::vector<double>>();
-        vec6 = config["imunoise"]["asstd"].as<std::vector<double>>();
-
-        options.imunoise.corr_time = config["imunoise"]["corrtime"].as<double>();
-    } catch (YAML::Exception &exception) {
-        std::cout << "Failed when loading configuration. Please check IMU noise!" << std::endl;
-        return false;
-    }
-    for (int i = 0; i < 3; i++) {
-        options.imunoise.gyr_arw[i]      = vec1[i];
-        options.imunoise.acc_vrw[i]      = vec2[i];
-        options.imunoise.gyrbias_std[i]  = vec3[i];
-        options.imunoise.accbias_std[i]  = vec4[i];
-        options.imunoise.gyrscale_std[i] = vec5[i];
-        options.imunoise.accscale_std[i] = vec6[i];
-    }
-
-    // 读取IMU误差初始标准差,如果配置文件中没有设置，则采用IMU噪声参数中的零偏和比例因子的标准差
-    // Load initial imu bias and scale std, set to bias and scale instability std if load failed
-    try {
-        vec1 = config["initbgstd"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        vec1 = {options.imunoise.gyrbias_std.x(), options.imunoise.gyrbias_std.y(), options.imunoise.gyrbias_std.z()};
-    }
-    try {
-        vec2 = config["initbastd"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        vec2 = {options.imunoise.accbias_std.x(), options.imunoise.accbias_std.y(), options.imunoise.accbias_std.z()};
-    }
-    try {
-        vec3 = config["initsgstd"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        vec3 = {options.imunoise.gyrscale_std.x(), options.imunoise.gyrscale_std.y(),
-                options.imunoise.gyrscale_std.z()};
-    }
-    try {
-        vec4 = config["initsastd"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        vec4 = {options.imunoise.accscale_std.x(), options.imunoise.accscale_std.y(),
-                options.imunoise.accscale_std.z()};
-    }
-    // IMU初始误差转换为标准单位
-    // convert initial imu errors' units to standard units
-    for (int i = 0; i < 3; i++) {
-        options.initstate_std.imuerror.gyrbias[i]  = vec1[i] * D2R / 3600.0;
-        options.initstate_std.imuerror.accbias[i]  = vec2[i] * 1e-5;
-        options.initstate_std.imuerror.gyrscale[i] = vec3[i] * 1e-6;
-        options.initstate_std.imuerror.accscale[i] = vec4[i] * 1e-6;
-    }
-
-    // IMU噪声参数转换为标准单位
-    // convert imu noise parameters' units to standard units
-    options.imunoise.gyr_arw *= (D2R / 60.0);
-    options.imunoise.acc_vrw /= 60.0;
-    options.imunoise.gyrbias_std *= (D2R / 3600.0);
-    options.imunoise.accbias_std *= 1e-5;
-    options.imunoise.gyrscale_std *= 1e-6;
-    options.imunoise.accscale_std *= 1e-6;
-    options.imunoise.corr_time *= 3600;
-
-    // GNSS天线杆臂, GNSS天线相位中心在IMU坐标系下位置
-    // gnss antenna leverarm, position of GNSS antenna phase center in IMU frame
-    try {
-        vec1 = config["antlever"].as<std::vector<double>>();
-    } catch (YAML::Exception &exception) {
-        std::cout << "Failed when loading configuration. Please check antenna leverarm!" << std::endl;
-        return false;
-    }
-    options.antlever = Eigen::Vector3d(vec1.data());
-
-    return true;
 }
 
 /**

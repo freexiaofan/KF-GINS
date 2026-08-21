@@ -148,6 +148,123 @@ sudo apt-get install gdb
 - 选择调试启动选项，点击VSCode左侧第四个按钮打开“运行和调试”菜单(或快捷键Ctrl+Shift+D)，左侧窗口上方选择“Windows 启动”, “Linux gdb 启动” 或 ”Mac lldb 启动“
 - 开始调试，点击左侧窗口上方的 绿色三角符号 开始调试(或快捷键F5调试)
 
+### 1.7 ROS1 节点
+
+`ros/` 目录是一个独立的 catkin package (`kf_gins_ros`)，把同一套滤波器接到 ROS 话题上：
+订阅 `sensor_msgs/Imu` 和 `sensor_msgs/NavSatFix`，把滤波结果发成 `nav_msgs/Odometry`。
+节点源码在 [src/ros/kf_gins_ros.cpp](src/ros/kf_gins_ros.cpp)，它只做数据接口，
+算法源码 (`src/kf-gins/`) 和离线的 `bin/KF-GINS` 共用同一份，没有任何拷贝或分叉。
+
+编译（把仓库放到 catkin 工作区的 `src/` 下即可）：
+
+```shell
+cd ~/catkin_ws
+catkin_make --pkg kf_gins_ros
+source devel/setup.bash
+```
+
+运行，最少只要指定两个话题：
+
+```shell
+roslaunch kf_gins_ros kf_gins.launch imu_topic:=/imu/data gnss_topic:=/gnss/fix
+
+# 或者
+rosrun kf_gins_ros kf_gins_ros_node \
+    _config:=$(rospack find kf_gins_ros)/config/kf-gins-ros.yaml \
+    _imu_topic:=/imu/data _gnss_topic:=/gnss/fix
+```
+
+**输出话题**
+
+| 话题                  | 类型                    | 内容                                              |
+| --------------------- | ----------------------- | ------------------------------------------------- |
+| `/kf_gins/odometry`   | `nav_msgs/Odometry`     | 滤波后的位姿、速度和协方差                        |
+| `/kf_gins/fix`        | `sensor_msgs/NavSatFix` | 滤波后的绝对位置 (纬经高)                         |
+| `/kf_gins/path`       | `nav_msgs/Path`         | 轨迹，给 rviz 看                                  |
+| `/kf_gins/gyro_bias`  | `Vector3Stamped`        | 估计的陀螺零偏 $deg/h$                            |
+| `/kf_gins/accel_bias` | `Vector3Stamped`        | 估计的加计零偏 $mGal$                             |
+| `/kf_gins/origin`     | `sensor_msgs/NavSatFix` | 局部坐标原点，latched                             |
+| tf                    | —                       | `world_frame` -> `body_frame`                     |
+
+Odometry 默认按 ROS 习惯输出：位置/速度在以对齐点为原点的 **ENU** 局部坐标系，
+姿态是 **ENU -> FLU(前左上)**，twist 按 REP-103 放在 `child_frame_id` 下。
+想和离线结果逐位对照时设 `_output_enu:=false`，此时保持 KF-GINS 原生的北东地 / 前右下。
+
+**滤波参数**照旧写在 yaml 里（`~config` 指向它），和离线版本用同一个解析器
+([src/kf-gins/gins_config.h](src/kf-gins/gins_config.h))，语义完全一致，
+所以已经调好的 `dataset/xxx/kf-gins.yaml` 可以直接拿来用。yaml 里的文件路径和处理时段
+在线跑用不到，会被忽略。
+
+**接口相关的 ROS 参数**（完整列表见 [src/ros/kf_gins_ros.cpp](src/ros/kf_gins_ros.cpp) 的 `loadParameters`）：
+
+| 参数                | 默认值    | 说明                                                                     |
+| ------------------- | --------- | ------------------------------------------------------------------------ |
+| `imu_frame`         | `flu`     | IMU 原始数据的坐标系：`flu`(ROS 标准前左上) / `frd`(KF-GINS 原生) / `rfu`(右前上) |
+| `gyro_unit`         | `rad/s`   | 也可 `deg/s`                                                             |
+| `accel_unit`        | `m/s^2`   | 也可 `g`（不少组合导航板卡输出的是 g）                                   |
+| `imu_integration`   | `trapezoid` | 角速度/比力转增量的积分方式，`rectangle` 用于和离线结果对账             |
+| `align_mode`        | `motion`  | 初始对齐方式，见下                                                       |
+| `sync_delay`        | `0.10` s  | 处理落后最新 IMU 多少，给晚到的 GNSS 留时间                              |
+| `gnss_std`          | `[0.5, 0.5, 1.0]` | NavSatFix 协方差不可用时的兜底标准差，北东地 $m$                 |
+| `gnss_max_std`      | `10.0` m  | 标准差超过它的定位直接丢，0 表示不检查                                   |
+| `output_enu`        | `true`    | 输出 ENU/FLU；`false` 保持 NED/FRD                                       |
+
+**初始对齐**。离线版本的初始位置/速度/姿态是人肉填在 yaml 里的，在线跑不能这么干，
+所以有三种方式：
+
+- `motion`（默认）：等车动起来，用一段长基线的 GNSS 位移方向定航向，水平姿态用停车时的加计调平。
+  基线长度取 `align_window`(默认 1 s)：相邻两个历元(0.1 s、9 m/s 下只有 0.9 m 基线)配上
+  1.6 cm 的位置噪声，航向 1σ 约 1.4°，拉到 9 m 基线就降到 0.15° 量级。这件事很要紧，
+  见下面的实测说明。
+- `static`：第一个 GNSS 定位置，速度置零，加计调平定水平姿态，航向用 yaml 的 `initatt`。
+- `config`：完全照 yaml 的 `initpos/initvel/initatt` 初始化，重放已知数据集时用。
+
+调平只在 GNSS 速度低于 `level_max_speed`(默认 0.5 m/s) 时才做。光看 IMU 是分不出
+"倾角"和"水平加速度"的：匀速巡航时角速度很小、比力的模也正好等于重力，纯 IMU 判据会把
+巡航当成静止，把车的纵向加速度读成俯仰角（实测 0.5~1.3° 的横滚/俯仰误差）。
+
+### 1.8 ROS 节点的实测验证
+
+用 [scripts/kfgins_txt2ros.py](scripts/kfgins_txt2ros.py) 把文本数据集回放成 ROS 话题，
+同一份数据同时喂给离线 `bin/KF-GINS` 和 ROS 节点，逐历元对账（120 s、100 Hz IMU、
+10 Hz GNSS、`static_log: true`）：
+
+```shell
+# 节点侧: _imu_integration:=rectangle 让增量原封不动还原, _align_mode:=config 让初始状态一致
+rosrun kf_gins_ros kf_gins_ros_node _config:=dataset/fulu_gnss_imu/kf-gins.yaml \
+    _imu_frame:=frd _imu_integration:=rectangle _align_mode:=config
+python3 scripts/kfgins_txt2ros.py --imu dataset/fulu_gnss_imu/IMU.txt \
+    --gnss dataset/fulu_gnss_imu/GNSS-RTK.txt --rate 100 --speed 6
+```
+
+`align_mode:=config` 下 11016 个共同历元的差异：
+
+| 量        | 平均      | p99      | 最大     |
+| --------- | --------- | -------- | -------- |
+| 水平位置  | 0.46 mm   | 1.1 cm   | 3.4 cm   |
+| 高程      | 0.13 mm   | —        | 7.8 cm   |
+| 速度      | 1.2 mm/s  | 3.1 cm/s | 0.23 m/s |
+| 横滚/俯仰 | —         | 0.02°    | 0.29°    |
+| 航向      | —         | 0.04°    | 0.40°    |
+
+残差来自流式处理和离线处理的一个固有差别：时间戳正好落在某个 IMU 历元上的 GNSS，
+离线版本处理那个历元时它已经在手里(`isToUpdate` 返回 2，更新当前历元)，在线时它必然
+比那帧 IMU 晚到，只能在下一历元以"靠近上一历元"(返回 1)的方式用掉。GNSS 又密又准时
+这点差别就是厘米量级。
+
+`align_mode:=motion`(默认) 下位置仍然收敛到离线结果的 7~14 cm 以内，横滚/俯仰收敛到
+0.03° 左右，但**航向会留下几度的偏差**：只有 GNSS 位置观测时航向的可观性很弱，
+初始航向错了之后滤波自己纠不回来（实测初始 1° 的误差会长到 8°）。两点说明：
+
+- 打开 `nhc: true`(非完整性约束) 能把航向偏差从 6.5° 压到 2.2°，因为它注入了
+  "速度必须指向车头"这条信息，航向从此可观。GNSS 长时间失锁时它的收益更大。
+- 剩下的 2° 压不下去，因为这份数据里**车速方向和车头方向本身就差 2.1°**
+  (安装偏角 + 侧滑)。任何从速度反推航向的方法都看不出这个偏差，要么用双天线测向，
+  要么把安装偏角标定出来。
+
+所以：位置精度上 ROS 节点和离线版本等价；航向精度取决于初始对齐，需要准确航向的场合
+请用 `align_mode:=config` 给初值、或者打开 `nhc`、或者引入外部测向。
+
 ## 2 KF-GINS使用
 
 ### 2.1 基础知识

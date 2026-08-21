@@ -3,3 +3,6 @@ lib/
 build/
 .idea/
 dataset/
+scripts/
+.history/
+docs/

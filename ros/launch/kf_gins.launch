@@ -1,0 +1,69 @@
+<launch>
+    <!-- ======================================================================
+         KF-GINS ROS 节点
+
+         最少只要指定两个话题:
+           roslaunch kf_gins_ros kf_gins.launch imu_topic:=/imu/data gnss_topic:=/gnss/fix
+
+         输出:
+           /kf_gins/odometry    nav_msgs/Odometry      滤波后的位姿(默认 ENU / FLU)
+           /kf_gins/fix         sensor_msgs/NavSatFix  滤波后的绝对位置
+           /kf_gins/path        nav_msgs/Path          轨迹, 给 rviz 看
+           /kf_gins/gyro_bias   估计的陀螺零偏 [deg/h]
+           /kf_gins/accel_bias  估计的加计零偏 [mGal]
+           /kf_gins/origin      局部坐标原点(latched)
+           tf: world_frame -> body_frame
+         ====================================================================== -->
+
+    <arg name="imu_topic"  default="/imu/data"/>
+    <arg name="gnss_topic" default="/gnss/fix"/>
+    <arg name="config"     default="$(find kf_gins_ros)/config/kf-gins-ros.yaml"/>
+
+    <!-- IMU 原始数据的坐标系: flu(ROS 标准, 前左上) | frd(KF-GINS 原生, 前右下) | rfu(右前上) -->
+    <arg name="imu_frame"  default="flu"/>
+    <arg name="gyro_unit"  default="rad/s"/>
+    <arg name="accel_unit" default="m/s^2"/>
+
+    <!-- 初始对齐: motion(等车动起来, 用GNSS速度定航向) | static(第一个GNSS + 加计调平) | config(照 yaml) -->
+    <arg name="align_mode"  default="motion"/>
+    <arg name="align_speed" default="2.0"/>
+
+    <arg name="world_frame" default="odom"/>
+    <arg name="body_frame"  default="imu_link"/>
+    <arg name="output"      default="screen"/>
+
+    <node pkg="kf_gins_ros" type="kf_gins_ros_node" name="kf_gins" output="$(arg output)">
+        <param name="config"      value="$(arg config)"/>
+        <param name="imu_topic"   value="$(arg imu_topic)"/>
+        <param name="gnss_topic"  value="$(arg gnss_topic)"/>
+        
+        <param name="tum_file" value="/mnt/nvme0n1p2/demo/id4_merged/eskf_traj.txt"/>
+
+        <param name="imu_frame"   value="$(arg imu_frame)"/>
+        <param name="gyro_unit"   value="$(arg gyro_unit)"/>
+        <param name="accel_unit"  value="$(arg accel_unit)"/>
+
+        <param name="align_mode"  value="$(arg align_mode)"/>
+        <param name="align_speed" value="$(arg align_speed)"/>
+
+        <param name="world_frame" value="$(arg world_frame)"/>
+        <param name="body_frame"  value="$(arg body_frame)"/>
+        <param name="publish_tf"  value="true"/>
+        <param name="output_enu"  value="true"/>
+
+        <!-- GNSS 比 IMU 晚到多少就等多少; 调大丢的 GNSS 更少, 代价是输出延迟 -->
+        <param name="sync_delay"   value="0.10"/>
+        <!-- NavSatFix 的协方差不可用时的兜底标准差, 北东地 [m] -->
+        <rosparam param="gnss_std">[0.5, 0.5, 1.0]</rosparam>
+        <!-- 标准差超过这个值的定位直接丢掉 [m], 0 表示不检查 -->
+        <param name="gnss_max_std" value="10.0"/>
+
+        <param name="gnss_rate" value="10.0"/>
+
+    </node>
+
+    <node pkg="rosbag" type="play" name="rosbag_play" args=" /mnt/nvme0n1p2/demo/id4_merged/2_kfgins.bag -d 3"/>
+ 
+
+
+</launch>

@@ -149,6 +149,123 @@ The debug operation is as follows:
 - Set debug startup option: click the fourth button on the left side of VSCode to open the "Run and Debug" menu (or the shortcut key Ctrl+Shift+D), and select "Windows 启动", "Linux gdb 启动" or "Mac lldb 启动" at the top of this menu window.
 - Start debugging, click the green triangle symbol at the top of the left window (or the shortcut key F5) to start debugging.
 
+### 1.7 ROS1 node
+
+`ros/` is a standalone catkin package (`kf_gins_ros`) that wires the very same filter to ROS
+topics: it subscribes `sensor_msgs/Imu` and `sensor_msgs/NavSatFix` and publishes the filtered
+state as `nav_msgs/Odometry`. The node lives in [src/ros/kf_gins_ros.cpp](src/ros/kf_gins_ros.cpp)
+and is only a data interface -- the algorithm sources (`src/kf-gins/`) are shared with the offline
+`bin/KF-GINS` binary, with no copy and no fork.
+
+Build it by placing the repository under the `src/` directory of a catkin workspace:
+
+```shell
+cd ~/catkin_ws
+catkin_make --pkg kf_gins_ros
+source devel/setup.bash
+```
+
+Running it only requires the two topic names:
+
+```shell
+roslaunch kf_gins_ros kf_gins.launch imu_topic:=/imu/data gnss_topic:=/gnss/fix
+
+# or
+rosrun kf_gins_ros kf_gins_ros_node \
+    _config:=$(rospack find kf_gins_ros)/config/kf-gins-ros.yaml \
+    _imu_topic:=/imu/data _gnss_topic:=/gnss/fix
+```
+
+**Published topics**
+
+| Topic                 | Type                    | Content                                     |
+| --------------------- | ----------------------- | ------------------------------------------- |
+| `/kf_gins/odometry`   | `nav_msgs/Odometry`     | filtered pose, velocity and covariance      |
+| `/kf_gins/fix`        | `sensor_msgs/NavSatFix` | filtered absolute position                  |
+| `/kf_gins/path`       | `nav_msgs/Path`         | trajectory for rviz                         |
+| `/kf_gins/gyro_bias`  | `Vector3Stamped`        | estimated gyro bias, $deg/h$                |
+| `/kf_gins/accel_bias` | `Vector3Stamped`        | estimated accelerometer bias, $mGal$        |
+| `/kf_gins/origin`     | `sensor_msgs/NavSatFix` | local frame origin, latched                 |
+| tf                    | -                       | `world_frame` -> `body_frame`               |
+
+By default the odometry follows the ROS conventions: position and velocity in a local **ENU**
+frame about the alignment point, orientation as **ENU -> FLU**, and the twist expressed in
+`child_frame_id` per REP-103. Set `_output_enu:=false` to keep the native NED / FRD of KF-GINS,
+which is what you want when cross-checking against offline results.
+
+**Filter parameters** still live in the yaml file (pointed at by `~config`) and are parsed by the
+same code as the offline version ([src/kf-gins/gins_config.h](src/kf-gins/gins_config.h)), so a
+yaml you already tuned works unchanged. The file paths and the processing interval in it are
+ignored online.
+
+**Interface parameters** (see `loadParameters` in the node for the full list):
+
+| Parameter           | Default     | Meaning                                                              |
+| ------------------- | ----------- | -------------------------------------------------------------------- |
+| `imu_frame`         | `flu`       | frame of the raw IMU: `flu` (ROS standard) / `frd` (KF-GINS native) / `rfu` |
+| `gyro_unit`         | `rad/s`     | also `deg/s`                                                         |
+| `accel_unit`        | `m/s^2`     | also `g`, which many integrated-navigation boards report             |
+| `imu_integration`   | `trapezoid` | rate-to-increment rule; `rectangle` reproduces increment-derived data |
+| `align_mode`        | `motion`    | initial alignment, see below                                         |
+| `sync_delay`        | `0.10` s    | how far behind the newest IMU to process, leaving room for late GNSS  |
+| `gnss_std`          | `[0.5, 0.5, 1.0]` | fallback std when the NavSatFix covariance is unusable, NED, $m$ |
+| `gnss_max_std`      | `10.0` m    | reject fixes above this std; 0 disables the check                     |
+| `output_enu`        | `true`      | ENU/FLU output; `false` keeps NED/FRD                                |
+
+**Initial alignment.** The offline version takes the initial position, velocity and attitude from
+the yaml by hand, which is not an option online, so there are three modes:
+
+- `motion` (default): wait until the vehicle moves and take the heading from a long-baseline GNSS
+  displacement, with roll/pitch from accelerometer levelling of a stopped interval. The baseline is
+  `align_window` (1 s by default): two adjacent epochs (0.1 s, only 0.9 m at 9 m/s) with 1.6 cm of
+  position noise give a 1-sigma heading of ~1.4 deg, while a 9 m baseline gives ~0.15 deg.
+- `static`: first GNSS as the position, zero velocity, levelled roll/pitch, yaw from `initatt`.
+- `config`: use `initpos/initvel/initatt` from the yaml verbatim, for replaying a known dataset.
+
+Levelling only runs while the GNSS speed is below `level_max_speed` (0.5 m/s by default). The IMU
+alone cannot separate a tilt from a horizontal acceleration: while cruising at constant speed the
+angular rate is small and the specific force magnitude still equals gravity, so an IMU-only test
+accepts cruising and reads the longitudinal acceleration as pitch (measured: 0.5~1.3 deg of
+roll/pitch error).
+
+### 1.8 Validation of the ROS node
+
+[scripts/kfgins_txt2ros.py](scripts/kfgins_txt2ros.py) replays a text dataset onto ROS topics, so
+the same data can be fed to both the offline binary and the node and compared epoch by epoch
+(120 s, 100 Hz IMU, 10 Hz GNSS, `static_log: true`).
+
+With `align_mode:=config`, over the 11016 common epochs:
+
+| Quantity            | Mean      | p99      | Max      |
+| ------------------- | --------- | -------- | -------- |
+| Horizontal position | 0.46 mm   | 1.1 cm   | 3.4 cm   |
+| Height              | 0.13 mm   | -        | 7.8 cm   |
+| Velocity            | 1.2 mm/s  | 3.1 cm/s | 0.23 m/s |
+| Roll / pitch        | -         | 0.02 deg | 0.29 deg |
+| Yaw                 | -         | 0.04 deg | 0.40 deg |
+
+The residual comes from an inherent difference between streaming and offline processing: a GNSS
+epoch stamped exactly on an IMU epoch is already in hand offline (`isToUpdate` returns 2 and
+updates the current epoch), while online it necessarily arrives after that IMU frame and can only
+be consumed on the next epoch as "near the previous epoch" (return 1).
+
+With the default `align_mode:=motion` the position still converges to within 7~14 cm of the
+offline result and roll/pitch to ~0.03 deg, but **the heading keeps an offset of a few degrees**:
+with GNSS position as the only measurement the heading is weakly observable and the filter never
+recovers from a bad initial value (measured: an initial 1 deg error grew to 8 deg). Two notes:
+
+- Enabling `nhc: true` (the non-holonomic constraint) cuts the heading offset from 6.5 deg to
+  2.2 deg, because it injects the information that the velocity must point along the vehicle's
+  forward axis, which makes the heading observable.
+- The remaining 2 deg cannot be removed, because in this dataset the velocity direction and the
+  vehicle heading genuinely differ by 2.1 deg (mounting misalignment plus sideslip). No
+  velocity-derived heading can see that offset; it needs a dual-antenna heading or a calibrated
+  mounting angle.
+
+So: the ROS node is equivalent to the offline version in position accuracy, while the heading
+accuracy depends on the initial alignment. Where an accurate heading matters, use
+`align_mode:=config`, enable `nhc`, or bring in an external heading source.
+
 ## 2 Use KF-GINS
 
 ### 2.1 Prerequisite Knowledge

@@ -66,6 +66,171 @@ typedef struct ImuNoise {
     double corr_time;
 } ImuNoise;
 
+/**
+ * 静止约束配置。只有GNSS位置观测时，车辆静止期间航向、水平失准角和全部比例因子都不可观，
+ * 状态会随系统噪声自由游走，表现为停车时位置抖动、起步瞬间位置跳变。
+ * 这里加两类处理:
+ *   1) 检测到静止后追加ZUPT/ZARU/ZIHR三类观测，把速度、陀螺零偏和航向直接约束住;
+ *   2) 静止期把不可观状态(比例因子)的系统噪声置零，不让它们随机游走。
+ *
+ * options for static constraints. With GNSS position as the only measurement, heading,
+ * horizontal misalignment and all scale factors are unobservable while the vehicle is
+ * stationary, so those states random-walk with the system noise. Two remedies here:
+ *   1) ZUPT/ZARU/ZIHR measurements once a static interval is detected;
+ *   2) zero the system noise of the unobservable states (scale factors) while static.
+ */
+typedef struct StaticOptions {
+
+    // 总开关，对应配置文件中的 static_log
+    // master switch, the 'static_log' entry in the config file
+    bool enable = false;
+
+    // ---- 静止检测 / static detection ----
+    // 阈值必须按"宁可漏检不可误检"来定: 漏检只是少加一次约束，误检会把蠕行(0.1~0.5 m/s)当成
+    // 静止、被ZUPT强行按成零速，实测能攒出米级位置误差。下面的默认值在实测数据上真静止召回
+    // 90%、蠕行段误检 0.4%、行驶段 0。
+    // thresholds follow "a miss is cheaper than a false alarm": a miss only skips a constraint,
+    // while a false alarm during creep (0.1~0.5 m/s) lets ZUPT force the velocity to zero and
+    // measurably builds up metre-level position error. The defaults below give 90% recall on true
+    // static intervals, 0.4% false alarms while creeping and 0 while driving on the test dataset.
+    // 滑窗时长 [s]
+    double window = 1.0;
+    // 窗内平均角速度模阈值 [rad/s]
+    double gyr_threshold = 0.10 * D2R;
+    // 窗内比力模标准差阈值 [m/s^2]
+    double acc_threshold = 0.04;
+    // 进入静止的速度门限 [m/s]。此时ZUPT还没生效，速度估计是干净的，用它排除匀速直线行驶
+    // (那时陀螺和比力也很平静)以及低速蠕行。
+    // velocity gate for ENTERING the static state [m/s]. ZUPT is not active yet so the velocity
+    // estimate is untouched; this rejects constant-speed straight driving (where the IMU is quiet
+    // as well) and slow creeping.
+    double vel_threshold = 0.10;
+    // ---- ZUPT 的额外准入条件 / extra admission test for ZUPT ----
+    // 起步检测在这套硬件上做不快，实测过三种信号都不行:
+    //   - 滑窗IMU判据: 有整个窗长的固有延迟(窗里还装满静止样本)，滞后1 s、攒出0.33 m
+    //   - 速度估计: ZUPT自己把它压在0.009~0.019 m/s，真静止p99是0.017，完全重叠
+    //   - 短窗/长窗比力阶跃: 车起步只有约0.4 m/s^2，短窗均值阶跃p50仅0.07 m/s^2，
+    //     而时间戳抖动让真静止段的p99就有0.38 m/s^2，分不开
+    // 所以退出延迟的下限就是GNSS间隔，这是这套数据的物理限制。既然如此就限制损害:
+    // 三项约束里只有ZUPT能把位置拖住(ZARU只碰陀螺零偏、ZIHR只碰航向，实测起步误差纹丝不动)，
+    // 所以只给ZUPT加GNSS确认条件 —— 必须有一个足够新、且位置新息足够小的GNSS历元背书，
+    // 才允许这一历元施加零速约束。这样即使起步没及时判出来，ZUPT最多多压 zupt_timeout 秒。
+    // Move-off cannot be detected quickly on this hardware; three signals were measured and all
+    // failed: the windowed IMU criteria lag by a full window (1 s, 0.33 m of error); the velocity
+    // estimate is held at 0.009~0.019 m/s by ZUPT itself against a static p99 of 0.017 m/s (full
+    // overlap); and the short-vs-long specific-force step is only 0.07 m/s^2 at move-off (the car
+    // pulls away at ~0.4 m/s^2) against a static p99 of 0.38 m/s^2 caused by timestamp jitter.
+    // The exit latency is therefore floored by the GNSS interval. So instead, bound the damage:
+    // of the three constraints only ZUPT can drag the position (ZARU only touches the gyro bias,
+    // ZIHR only the heading; measured move-off error is unchanged by either), so only ZUPT gets a
+    // GNSS admission test -- it needs a fresh enough GNSS epoch with a small enough position
+    // innovation to endorse it. A missed move-off then costs at most zupt_timeout seconds.
+    //
+    // 位置新息阈值 [m]。量级参考GNSS位置标准差; 真静止时滤波在平滑GNSS，新息明显小于1个sigma
+    // (实测GNSS std模约0.025 m，静止期新息约0.01 m)，所以可以取到sigma以下而不误拒。
+    // position innovation threshold [m], scaled to the GNSS position std. While genuinely static
+    // the filter smooths GNSS so the innovation sits well below one sigma (measured: std norm
+    // ~0.025 m, innovation ~0.01 m), which is why a sub-sigma value does not cause false rejects.
+    double pos_threshold = 0.03;
+    // 背书用的GNSS历元最大年龄 [s]。取得越小，起步没判出来时ZUPT的过压时间越短，
+    // 但GNSS变稀之后ZUPT的占空比也跟着降低。
+    // maximum age of the endorsing GNSS epoch [s]. Smaller bounds the over-clamping after a missed
+    // move-off more tightly, at the cost of a lower ZUPT duty cycle once GNSS gets sparse.
+    double zupt_timeout = 0.15;
+    // 退出静止时IMU两项阈值的放宽倍数(滞回)，防止统计量在阈值附近反复进出静止。
+    // 只作用在陀螺和比力两项上，速度门限不放宽。
+    // relaxation factor applied to the two IMU thresholds when leaving the static state, avoids
+    // chattering. It applies to the gyro and specific-force criteria only; the velocity gate is not
+    // relaxed.
+    double hysteresis = 1.5;
+
+    // ---- 静止约束观测噪声 / measurement noise of the static constraints ----
+    // 零速观测(ZUPT)标准差 [m/s]
+    Eigen::Vector3d zupt_std = {0.02, 0.02, 0.02};
+    // 零角速率观测(ZARU)标准差 [rad/s]，取单历元陀螺白噪声水平
+    Eigen::Vector3d zaru_std = {0.05 * D2R, 0.05 * D2R, 0.05 * D2R};
+    // 零积分航向观测(ZIHR)标准差 [rad]
+    double zihr_std = 0.5 * D2R;
+    // ZIHR施加间隔 [s]。参考航向在整个静止段是同一个值，逐历元施加会重复利用同一条信息、
+    // 把航向协方差压得虚低，所以降频使用
+    // ZIHR is applied at this interval; the reference yaw is constant over the whole static
+    // interval, so applying it every epoch would reuse the same information and make the
+    // heading covariance unrealistically small
+    double zihr_interval = 1.0;
+
+    // ---- 静止期冻结不可观状态 / freeze unobservable states while static ----
+    // 冻结比例因子。静止时角速度为零、比力只有重力，比例因子完全不可观，必须冻结
+    // scale factors are fully unobservable while static, freezing them is the point
+    bool freeze_scale = true;
+    // 冻结零偏。默认不冻结: 有了ZARU/ZUPT之后零偏反而是可观的，静止段正是估零偏的好时机
+    // biases become observable thanks to ZARU/ZUPT, so a static interval is a good time to
+    // estimate them, do not freeze them by default
+    bool freeze_bias = false;
+
+} StaticOptions;
+
+/**
+ * 非完整性约束(NHC)配置。车轮不侧滑、不离地，所以车体系下的横向和垂向速度约为零。
+ * 这个约束不需要任何额外传感器，却能在GNSS中断期间同时约束住速度方向和航向 ——
+ * 惯导递推时航向误差本来是自由增长的，NHC把"速度必须指向车头"这个信息注入进来，
+ * 直接压住横向误差的累积。GNSS长时间失锁(隧道、地下车库)时收益最大。
+ *
+ * non-holonomic constraint: the wheels neither slip sideways nor leave the ground, so the lateral
+ * and vertical velocity in the vehicle frame are near zero. It needs no extra sensor yet constrains
+ * both the velocity direction and the heading during a GNSS outage, where the heading error would
+ * otherwise grow unchecked. The payoff is largest during long outages (tunnels, underground).
+ */
+typedef struct NhcOptions {
+
+    // 总开关，对应配置文件中的 nhc
+    // master switch, the 'nhc' entry in the config file
+    bool enable = false;
+
+    // 横向、垂向速度观测标准差 [m/s]
+    // std of the lateral and vertical velocity measurements [m/s]
+    Eigen::Vector2d std = {0.20, 0.50};
+
+    // 是否同时约束垂向速度。默认关闭。
+    // 「车轮不离地」听起来和「不侧滑」一样成立，但实测在有坡度变化的路段(海底隧道先下坡再
+    // 上坡)这条约束会把高程拽偏: 隧道末端高程误差 +0.04 m -> +2.90 m，而水平最大误差只从
+    // 14.38 m 改善到 13.77 m。补了俯仰角速度的杆臂项也几乎没变(+2.94 -> +2.90)，说明不是
+    // 杆臂问题，是约束本身在坡道上不成立。所以默认只约束横向。
+    // 平坦路面(城市道路、停车场)可以打开，能再多拿一点水平精度。
+    // whether to also constrain the vertical velocity. Off by default.
+    // "the wheels stay on the ground" sounds as solid as "no sideslip", but on a road with changing
+    // grade (the harbour tunnel descends then climbs) it measurably drags the height: tunnel-exit
+    // height error goes +0.04 m -> +2.90 m while the horizontal max only improves 14.38 -> 13.77 m.
+    // Adding the pitch-rate lever term barely changed it (+2.94 -> +2.90), so this is not a lever
+    // problem: the constraint genuinely does not hold on a grade. Enable it on flat roads.
+    bool use_vertical = false;
+
+    // IMU 到车辆瞬时转动中心(约等于后轴中心)的纵向距离 [m]。
+    // IMU 不在转动中心上时，转弯会让IMU处产生真实的横向速度 v_lat = wz * lever，
+    // 转弯越急这个"违反约束"的量越大。直接用固定std会让滤波器在转弯时被错误观测拉偏，
+    // 所以把它折进观测噪声: std_lat_eff = sqrt(std_lat^2 + (lever*wz)^2)。
+    // 不清楚具体值时给个 1~2 m 的量级即可，宁可偏大。
+    // longitudinal distance from the IMU to the vehicle's instantaneous centre of rotation
+    // (roughly the rear axle) [m]. Off-centre mounting makes turning produce a genuine lateral
+    // velocity v_lat = wz * lever at the IMU, so a fixed std would let the filter be pulled by a
+    // measurement that is simply wrong while cornering. Fold it into the noise instead:
+    // std_lat_eff = sqrt(std_lat^2 + (lever*wz)^2). When unknown, 1~2 m is a safe over-estimate.
+    double lever = 1.5;
+
+    // 低于该速度不施加约束 [m/s]。停车和蠕行时车体前向没有定义，约束反而有害;
+    // 静止的情况交给 static_log 那套 ZUPT/ZARU/ZIHR 处理。
+    // below this speed the constraint is not applied [m/s]: the vehicle's forward direction is
+    // undefined when stopped or creeping, and static intervals are handled by static_log instead.
+    double min_speed = 2.0;
+
+    // 施加间隔 [s]。约束误差(侧滑、路面起伏)在时间上是强相关的，逐历元按独立观测施加会
+    // 让滤波器过度自信，把协方差压得虚低。降频到 10~20 Hz 量级即可。
+    // application interval [s]. The constraint error (sideslip, road undulation) is strongly
+    // time-correlated, so applying it every epoch as an independent measurement makes the filter
+    // overconfident and drives the covariance unrealistically low. 10~20 Hz is plenty.
+    double interval = 0.1;
+
+} NhcOptions;
+
 typedef struct GINSOptions {
 
     // 初始状态和状态标准差
@@ -80,6 +245,14 @@ typedef struct GINSOptions {
     // 安装参数
     // install parameters
     Eigen::Vector3d antlever = {0, 0, 0};
+
+    // 静止约束参数
+    // static constraint parameters
+    StaticOptions staticopt;
+
+    // 非完整性约束参数
+    // non-holonomic constraint parameters
+    NhcOptions nhcopt;
 
     void print_options() {
         std::cout << "---------------KF-GINS Options:---------------" << std::endl;
@@ -132,7 +305,39 @@ typedef struct GINSOptions {
 
         // 打印GNSS天线杆臂
         // print GNSS antenna leverarm
-        std::cout << " - Antenna leverarm: " << antlever.transpose() << " [m] " << std::endl << std::endl;
+        std::cout << " - Antenna leverarm: " << antlever.transpose() << " [m] " << std::endl;
+
+        // 打印静止约束参数
+        // print static constraint parameters
+        std::cout << " - Static constraint (static_log): " << (staticopt.enable ? "ON" : "OFF") << std::endl;
+        if (staticopt.enable) {
+            std::cout << '\t' << "- detect window: " << staticopt.window << " [s] " << std::endl;
+            std::cout << '\t' << "- gyr threshold: " << staticopt.gyr_threshold * R2D << " [deg/s] " << std::endl;
+            std::cout << '\t' << "- acc threshold: " << staticopt.acc_threshold << " [m/s^2] " << std::endl;
+            std::cout << '\t' << "- vel threshold: " << staticopt.vel_threshold
+                      << " [m/s], imu threshold hysteresis on exit: " << staticopt.hysteresis << std::endl;
+            std::cout << '\t' << "- ZUPT admission: gnss innovation < " << staticopt.pos_threshold << " [m], age < "
+                      << staticopt.zupt_timeout << " [s] " << std::endl;
+            std::cout << '\t' << "- ZUPT std: " << staticopt.zupt_std.transpose() << " [m/s] " << std::endl;
+            std::cout << '\t' << "- ZARU std: " << staticopt.zaru_std.transpose() * R2D << " [deg/s] " << std::endl;
+            std::cout << '\t' << "- ZIHR std: " << staticopt.zihr_std * R2D << " [deg], interval "
+                      << staticopt.zihr_interval << " [s] " << std::endl;
+            std::cout << '\t' << "- freeze scale: " << (staticopt.freeze_scale ? "yes" : "no")
+                      << ", freeze bias: " << (staticopt.freeze_bias ? "yes" : "no") << std::endl;
+        }
+        // 打印非完整性约束参数
+        // print non-holonomic constraint parameters
+        std::cout << " - Non-holonomic constraint (nhc): " << (nhcopt.enable ? "ON" : "OFF") << std::endl;
+        if (nhcopt.enable) {
+            std::cout << '\t' << "- lateral std: " << nhcopt.std[0] << " [m/s], vertical: "
+                      << (nhcopt.use_vertical ? std::to_string(nhcopt.std[1]) + " [m/s]" : std::string("OFF"))
+                      << std::endl;
+            std::cout << '\t' << "- lever to rotation centre: " << nhcopt.lever << " [m] " << std::endl;
+            std::cout << '\t' << "- min speed: " << nhcopt.min_speed << " [m/s], interval "
+                      << nhcopt.interval << " [s] " << std::endl;
+        }
+
+        std::cout << std::endl;
     }
 
 } GINSOptions;

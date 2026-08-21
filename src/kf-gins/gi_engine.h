@@ -24,6 +24,7 @@
 #define GI_ENGINE_H
 
 #include <Eigen/Dense>
+#include <deque>
 #include <vector>
 
 #include "common/types.h"
@@ -127,6 +128,35 @@ public:
         return Cov_;
     }
 
+    /**
+     * @brief IMU数据出现空洞后重启滤波
+     *        restart the filter after an IMU data gap
+     *
+     *        空洞期间没有IMU增量可用，无法做机械编排，硬撑过去会让状态落后
+     *        (落后量 = 车速 x 空洞时长)，随后被GNSS猛拽回来，产生米级位置尖峰和
+     *        十几 m/s 的速度、几度的姿态跳变。这里直接把滤波器重启:
+     *          - 位置用空洞结束时刻的GNSS位置重置
+     *          - 速度、姿态沿用空洞前的估计(没有别的信息来源)
+     *          - 协方差回到配置的初始不确定度
+     *          - IMU零偏/比例因子估计保留(慢变量，空洞前学到的仍然有效)
+     *
+     * @param [in] blh       重启时刻的位置, 纬度[rad] 经度[rad] 椭球高[m]
+     *                       position at restart, latitude[rad] longitude[rad] height[m]
+     * @param [in] blh_std   位置标准差, 北东地 [m]
+     *                       position std, north-east-down [m]
+     * @param [in] timestamp 重启时刻
+     *                       restart timestamp
+     * */
+    void restartAfterImuGap(const Eigen::Vector3d &blh, const Eigen::Vector3d &blh_std, double timestamp);
+
+    /**
+     * @brief 当前历元是否判定为静止
+     *        whether the current epoch is detected as static
+     * */
+    bool isStatic() const {
+        return isstatic_;
+    }
+
 private:
     /**
      * @brief 初始化系统状态和协方差
@@ -182,6 +212,46 @@ private:
      * @param [in,out] gnssdata
      * */
     void gnssUpdate(GNSS &gnssdata);
+
+    /**
+     * @brief 用当前历元IMU更新静止检测滑窗，并判断是否静止
+     *        push the current imudata into the detection window and tell if the carrier is static
+     *
+     *        三个条件同时满足才判静止:
+     *          - 窗内平均角速度的模足够小 (车静止时只剩陀螺零偏，约0.005 deg/s)
+     *          - 窗内比力模的标准差足够小 (发动机/路面振动一停就掉一个量级)
+     *          - 当前速度估计足够小 (匀速直线行驶时前两个条件也成立，必须靠速度排除)
+     *
+     *        all three conditions must hold: small mean angular rate, small std of the specific
+     *        force magnitude, and small velocity (the last one rejects constant-speed driving,
+     *        where the first two hold as well)
+     *
+     * @return 是否静止 / true if static
+     * */
+    bool detectStatic();
+
+    /**
+     * @brief 非完整性约束(NHC)更新: 车体系横向和垂向速度为零
+     *        non-holonomic constraint update: zero lateral and vertical velocity in the vehicle frame
+     *
+     *        观测量是把当前速度估计旋到车体系后的横向/垂向分量。这两个分量同时依赖速度误差
+     *        和失准角，所以 H 在 V 和 PHI 两块都有值 —— 这正是它能约束航向的原因:
+     *        航向错了，速度方向就不指向车头，横向分量就不为零。
+     * */
+    void nhcUpdate();
+
+    /**
+     * @brief 静止约束更新: ZUPT(零速) + ZARU(零角速率) + ZIHR(零积分航向)
+     *        static constraint update: ZUPT + ZARU + ZIHR
+     *
+     *        ZUPT: 静止时载体速度为零，直接观测速度误差，顺带把水平失准角和加计零偏
+     *              从"倾角-零偏"的耦合里分开
+     *        ZARU: 静止时陀螺输出只应包含地球自转在载体系的投影，残差即陀螺零偏，
+     *              这是静止段能直接观测陀螺零偏的唯一途径
+     *        ZIHR: 静止期间航向不应变化，用进入静止时锁存的航向作为参考，
+     *              直接把航向误差的增长按住
+     * */
+    void staticUpdate();
 
     /**
      * @brief Kalman 预测,
@@ -251,6 +321,26 @@ private:
     Eigen::MatrixXd Cov_;
     Eigen::MatrixXd Qc_;
     Eigen::MatrixXd dx_;
+
+    // 静止检测与静止约束相关
+    // static detection and static constraint variables
+    std::deque<IMU> staticwindow_;
+    bool isstatic_ = false;
+    // 最近一次GNSS位置新息的模及其时刻，作为ZUPT的准入条件
+    // magnitude and time of the latest GNSS position innovation, the ZUPT admission test
+    double gnssinnovation_     = 0;
+    double gnssinnovationtime_ = -1e10;
+    // 进入静止时锁存的航向，作为ZIHR的参考 [rad]
+    // yaw latched when the static interval begins, the ZIHR reference [rad]
+    double staticyaw_ = 0;
+    // 静止段开始时刻，以及上一次施加ZIHR的时刻
+    // start time of the static interval, and the time ZIHR was last applied
+    double statictime_ = 0;
+    double zihrtime_   = 0;
+
+    // 上一次施加NHC的时刻
+    // the time NHC was last applied
+    double nhctime_ = 0;
 
     const int RANK      = 21;
     const int NOISERANK = 18;

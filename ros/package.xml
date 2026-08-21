@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>kf_gins_ros</name>
+  <version>1.0.0</version>
+  <description>
+    ROS1 wrapper for KF-GINS (EKF-based GNSS/INS integrated navigation).
+    Subscribes sensor_msgs/Imu and sensor_msgs/NavSatFix, publishes the filtered
+    state as nav_msgs/Odometry. The filter itself lives in ../src/kf-gins and is
+    shared with the standalone offline binary.
+  </description>
+
+  <maintainer email="wlq@whu.edu.cn">i2Nav Group, Wuhan University</maintainer>
+  <license>GPLv3</license>
+  <url type="repository">https://github.com/i2Nav-WHU/KF-GINS</url>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <depend>roscpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
+  <depend>yaml-cpp</depend>
+</package>
