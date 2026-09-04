@@ -83,3 +83,24 @@ nhcoptions:
   lever: 1.5             # IMU 到瞬时转动中心(约后轴中心)的纵向距离 [m]
   minspeed: 2.0          # 低于该速度不施加 [m/s]
   interval: 0.1          # 施加间隔 [s]
+
+# 轮速计(里程计)辅助总开关: 观测车体系前向速度, 正好补上NHC留空的前向轴。
+# GNSS长时间失锁(隧道、地下车库)时收益最大, 能把纯惯导递推变成航位推算。
+# 只是打开这里还不够: ROS节点还需要 ~wheelodom_topic 指向一个 nav_msgs/Odometry 话题
+# (取其 twist.twist.linear.x 作为车体系前向速度), 见 launch 文件里的说明。
+# master switch for wheel-odometer aiding: observes the forward velocity in the vehicle
+# frame, exactly the axis NHC leaves unconstrained. Pays off most during a long GNSS outage
+# (tunnel, underground car park), turning inertial coasting into dead reckoning.
+# Turning this on alone is not enough: the ROS node also needs ~wheelodom_topic pointed at a
+# nav_msgs/Odometry topic (its twist.twist.linear.x is taken as the forward speed), see the
+# launch file.
+wheelodom: false
+
+wheelodomoptions:
+  std: 0.15              # 前向速度观测标准差 [m/s]
+  lever: [0.0, 0.0, 0.0] # 里程计有效测量点相对IMU的杆臂, 前右下 [m] (纵向分量不影响此更新)
+  mountyaw: 0.0           # 里程计测速方向相对IMU x轴的安装偏角 [deg]
+  minspeed: 0.5           # 低于该速度不施加 [m/s]
+  interval: 0.1           # 施加间隔 [s]
+  initscalestd: 5.0       # 比例因子初始标准差 [%]
+  scalestd: 0.01          # 比例因子过程噪声标准差 [%]

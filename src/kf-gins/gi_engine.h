@@ -104,6 +104,15 @@ public:
         imu2.dtheta = imu2.dtheta - midimu.dtheta;
         imu2.dvel   = imu2.dvel - midimu.dvel;
         imu2.dt     = imu2.dt - midimu.dt;
+
+        // 轮速里程增量同样要按lamda拆分，否则GNSS更新把这一历元切成两段传播之后，
+        // 后半段的wheelodomvel还是切分前的整段里程，配上被切短的dt会把速度算大
+        // split the wheel-odometer distance increment by the same lamda, otherwise once a GNSS
+        // update splits this epoch into two mechanization steps, the second half would still carry
+        // the un-split full-epoch distance paired with a shortened dt, inflating the recovered speed
+        midimu.wheelodomvel   = imu2.wheelodomvel * lamda;
+        midimu.wheelodomvalid = imu2.wheelodomvalid;
+        imu2.wheelodomvel     = imu2.wheelodomvel - midimu.wheelodomvel;
     }
 
     /**
@@ -155,6 +164,16 @@ public:
      * */
     bool isStatic() const {
         return isstatic_;
+    }
+
+    /**
+     * @brief 当前估计的轮速计比例因子误差 [-] (0.05 表示轮速计比真实速度快5%)，
+     *        仅供日志/调试查看；wheelodom未开启时恒为0
+     *        current estimated wheel-odometer scale factor error [-] (0.05 means the odometer
+     *        reads 5% faster than the truth), for logging/debugging only; stays 0 when wheelodom is off
+     * */
+    double getWheelOdomScale() const {
+        return wheelodomscale_;
     }
 
 private:
@@ -239,6 +258,22 @@ private:
      *        航向错了，速度方向就不指向车头，横向分量就不为零。
      * */
     void nhcUpdate();
+
+    /**
+     * @brief 轮速计(里程计)前向速度更新
+     *        wheel-odometer forward-velocity update
+     *
+     *        观测量是把当前速度估计旋到车体系后的前向分量(考虑安装偏角mount_yaw)，和轮速计
+     *        测到的前向速度(经在线估计的比例因子补偿后)作差。这正是NHC故意不管的那个轴，
+     *        两者结合起来车体系三个方向的速度就都被约束住了。
+     *
+     *        the measurement is the forward component of the velocity estimate rotated into the
+     *        vehicle frame (accounting for the mount_yaw misalignment), compared against the
+     *        odometer's forward speed after online scale-factor compensation. This is exactly the
+     *        axis NHC leaves alone; combined with NHC all three body-frame velocity components end
+     *        up constrained.
+     * */
+    void wheelodomUpdate();
 
     /**
      * @brief 静止约束更新: ZUPT(零速) + ZARU(零角速率) + ZIHR(零积分航向)
@@ -342,13 +377,29 @@ private:
     // the time NHC was last applied
     double nhctime_ = 0;
 
-    const int RANK      = 21;
-    const int NOISERANK = 18;
+    // 轮速计比例因子误差估计, 口径和IMU零偏/比例因子一致("真值-估计")；wheelodom未开启时恒为0
+    // wheel-odometer scale factor error estimate, same "truth - estimate" convention as the IMU
+    // bias/scale states; stays 0 while wheelodom is disabled
+    double wheelodomscale_ = 0;
+    // 上一次施加轮速更新的时刻
+    // the time the odometer update was last applied
+    double wheelodomtime_ = 0;
+
+    const int RANK      = 22;
+    const int NOISERANK = 19;
 
     // 状态ID和噪声ID
     // state ID and noise ID
-    enum StateID { P_ID = 0, V_ID = 3, PHI_ID = 6, BG_ID = 9, BA_ID = 12, SG_ID = 15, SA_ID = 18 };
-    enum NoiseID { VRW_ID = 0, ARW_ID = 3, BGSTD_ID = 6, BASTD_ID = 9, SGSTD_ID = 12, SASTD_ID = 15 };
+    enum StateID { P_ID = 0, V_ID = 3, PHI_ID = 6, BG_ID = 9, BA_ID = 12, SG_ID = 15, SA_ID = 18, WHEELODOMS_ID = 21 };
+    enum NoiseID {
+        VRW_ID    = 0,
+        ARW_ID    = 3,
+        BGSTD_ID  = 6,
+        BASTD_ID  = 9,
+        SGSTD_ID  = 12,
+        SASTD_ID  = 15,
+        WHEELODOMSSTD_ID = 18
+    };
 };
 
 #endif // GI_ENGINE_H

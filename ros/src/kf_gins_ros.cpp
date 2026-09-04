@@ -108,6 +108,20 @@ public:
         imu_sub_  = nh_.subscribe(imu_topic_, 2000, &KfGinsRos::imuCallback, this);
         gnss_sub_ = nh_.subscribe(gnss_topic_, 200, &KfGinsRos::gnssCallback, this);
 
+        // 轮速计: 只有 yaml 里 wheelodom:true 时才订阅，两个开关都要打开才会真正用上轮速
+        // wheel odometer: subscribed only when the yaml has wheelodom:true; both switches must be on
+        // for the wheel speed to actually be used
+        if (options_.wheelodomopt.enable) {
+            if (wheelodom_topic_.empty()) {
+                ROS_WARN("'wheelodom' is enabled in the configuration but '~wheelodom_topic' is empty; "
+                         "wheel-odometer aiding will not run.");
+            } else {
+                wheelodom_sub_ = nh_.subscribe(wheelodom_topic_, 200, &KfGinsRos::wheelodomCallback, this);
+                ROS_INFO_STREAM("Wheel-odometer aiding: ON, topic = " << wheelodom_topic_ << ", max gap = " << wheelodom_max_gap_
+                                                                       << " s");
+            }
+        }
+
         report_timer_ = nh_.createTimer(ros::Duration(5.0), &KfGinsRos::reportTimer, this);
 
         path_.header.frame_id = world_frame_;
@@ -133,6 +147,20 @@ private:
 
         pnh_.param<std::string>("imu_topic", imu_topic_, "/imu/data");
         pnh_.param<std::string>("gnss_topic", gnss_topic_, "/gnss/fix");
+        // 轮速计话题, 参照 nav_msgs/Odometry 的定义: 取 twist.twist.linear.x 作为车体系
+        // 前向速度(该话题的 twist 通常就是表达在车体/base_link系下的, 和 KF-GINS 需要的
+        // 前向速度定义一致)。留空表示不接轮速, 即使 yaml 里 wheelodom:true 也不会订阅。
+        // wheel-odometer topic, following the nav_msgs/Odometry convention: twist.twist.linear.x
+        // is taken as the forward velocity in the vehicle frame (that topic's twist is normally
+        // expressed in the vehicle/base_link frame already, matching what KF-GINS wants here).
+        // Empty means no odometer input, even if the yaml has wheelodom:true.
+        pnh_.param<std::string>("wheelodom_topic", wheelodom_topic_, "");
+        // 轮速数据最大允许陈旧时间 [s]: 超过这个间隔就认为轮速失效, 该IMU历元当作没有轮速
+        // (wheelodomvalid=false), 不会拿一个过期很久的速度值去当前向速度约束。
+        // maximum allowed staleness of the wheel-speed sample [s]: beyond it the odometer is
+        // treated as unavailable for this IMU epoch (wheelodomvalid=false), so a long-stale speed value
+        // never gets used as the forward-velocity constraint.
+        pnh_.param<double>("wheelodom_max_gap", wheelodom_max_gap_, 0.5);
         pnh_.param<std::string>("world_frame", world_frame_, "odom");
         pnh_.param<std::string>("body_frame", body_frame_, "imu_link");
         pnh_.param<bool>("publish_tf", publish_tf_, true);
@@ -290,6 +318,11 @@ private:
                                          << gnss_std_.transpose() << " m (north-east-down)"
                                          << "\n - IMU gap threshold: " << imu_max_gap_ << " s"
                                          << "\n - GNSS/IMU sync delay: " << sync_delay_ << " s"
+                                         << (options_.wheelodomopt.enable
+                                                 ? "\n - Wheel-odometer topic: " +
+                                                       (wheelodom_topic_.empty() ? std::string("(none, disabled)")
+                                                                            : wheelodom_topic_)
+                                                 : "")
                                          << (gnss_interval_ > 0
                                                  ? "\n - GNSS decimated to " + std::to_string(1.0 / gnss_interval_) +
                                                        " Hz"
@@ -404,7 +437,15 @@ private:
         imu.dt     = dt;
         imu.dtheta = trapezoid_ ? Eigen::Vector3d(0.5 * (last_gyr_ + gyr) * dt) : Eigen::Vector3d(gyr * dt);
         imu.dvel   = trapezoid_ ? Eigen::Vector3d(0.5 * (last_acc_ + acc) * dt) : Eigen::Vector3d(acc * dt);
-        imu.odovel = 0;
+
+        // 轮速: 零阶保持最近一次收到的车体前向速度, 换算成和dtheta/dvel同样的增量形式。
+        // 超过 wheelodom_max_gap 没收到新的轮速就当作没有(wheelodomvalid=false), 不拿陈旧值去约束。
+        // wheel speed: zero-order hold the most recently received forward speed, converted into
+        // the same increment convention as dtheta/dvel. If no fresh sample arrived within
+        // wheelodom_max_gap, treat it as unavailable (wheelodomvalid=false) rather than using a stale value.
+        bool wheelodom_fresh = has_wheelodom_ && std::fabs(time - last_wheelodom_time_) < wheelodom_max_gap_;
+        imu.wheelodomvel     = wheelodom_fresh ? last_wheelodom_speed_ * dt : 0.0;
+        imu.wheelodomvalid   = wheelodom_fresh;
 
         last_imu_time_ = time;
         last_gyr_      = gyr;
@@ -496,6 +537,30 @@ private:
         }
 
         process();
+    }
+
+    // 轮速计回调。只做一件事: 记住"最新一次收到的车体前向速度和它的时刻", 不在这里推进
+    // 滤波(推进交给 imuCallback/process(), 和 GNSS 的处理方式不同 —— GNSS 是稀疏的离散
+    // 观测按时间对齐着送进 GIEngine, 轮速则是"零阶保持"到每一个IMU历元, 因为轮速的采样率
+    // 通常远低于IMU且变化缓慢, 没必要单独做时间内插)。
+    // wheel-odometer callback. It only remembers "the most recently received forward speed and
+    // its timestamp"; advancing the filter is left to imuCallback/process(), unlike GNSS which is
+    // a sparse discrete measurement fed into GIEngine time-aligned. The wheel speed is instead
+    // zero-order-held onto every IMU epoch, since its own rate is normally far below the IMU's and
+    // it varies slowly, so interpolating it is not worth the complexity.
+    void wheelodomCallback(const nav_msgs::OdometryConstPtr &msg) {
+
+        wheelodom_count_++;
+
+        double speed = msg->twist.twist.linear.x;
+        if (!std::isfinite(speed)) {
+            ROS_WARN_THROTTLE(5.0, "Wheel-odometer forward speed is not finite, sample dropped.");
+            return;
+        }
+
+        last_wheelodom_speed_ = speed;
+        last_wheelodom_time_  = use_header_stamp_ ? msg->header.stamp.toSec() : ros::Time::now().toSec();
+        has_wheelodom_        = true;
     }
 
     // NavSatFix 的协方差是 ENU 顺序的行主序 3x3, KF-GINS 的 std 是北东地
@@ -1089,18 +1154,25 @@ private:
                      measured_rate, imu_rate_);
         }
 
+        std::string wheelodom_report;
+        if (options_.wheelodomopt.enable) {
+            bool wheelodom_fresh = has_wheelodom_ && (ros::Time::now().toSec() - last_wheelodom_time_) < wheelodom_max_gap_;
+            wheelodom_report     = " | odo recv " + std::to_string(wheelodom_count_) + (wheelodom_fresh ? " (fresh)" : " (stale!)") +
+                          ", scale " + std::to_string(engine_->getWheelOdomScale() * 1e2) + "%";
+        }
+
         ROS_INFO("KF-GINS t = %.3f | %ld epochs @ %.1f Hz, gnss used %ld / recv %ld (late %ld, rejected %ld, "
                  "decimated %ld) | pos std %.2f %.2f %.2f m | yaw %.2f deg (std %.2f) | %s%ld imu gap(s), "
-                 "%ld bad imu dt",
+                 "%ld bad imu dt%s",
                  engine_->timestamp(), epoch_count_, measured_rate, gnss_used_, gnss_count_, gnss_late_,
                  gnss_rejected_, gnss_decimated_, std::sqrt(P(0, 0)), std::sqrt(P(1, 1)), std::sqrt(P(2, 2)),
                  nav.euler[2] * R2D, std::sqrt(P(8, 8)) * R2D, engine_->isStatic() ? "STATIC | " : "", gap_count_,
-                 imu_bad_dt_);
+                 imu_bad_dt_, wheelodom_report.c_str());
     }
 
     // ========================================================================
     ros::NodeHandle nh_, pnh_;
-    ros::Subscriber imu_sub_, gnss_sub_;
+    ros::Subscriber imu_sub_, gnss_sub_, wheelodom_sub_;
     ros::Publisher odom_pub_, fix_pub_, path_pub_, gyrbias_pub_, accbias_pub_, origin_pub_;
     ros::Timer report_timer_;
     tf2_ros::TransformBroadcaster tf_broadcaster_;
@@ -1109,7 +1181,7 @@ private:
     bool ok_ = false;
 
     // 参数 / parameters
-    std::string imu_topic_, gnss_topic_, world_frame_, body_frame_;
+    std::string imu_topic_, gnss_topic_, wheelodom_topic_, world_frame_, body_frame_;
     std::string imu_frame_, gyro_unit_, accel_unit_, align_mode_, imu_integration_;
     std::string tum_file_;
     std::ofstream tum_ofs_;
@@ -1117,7 +1189,7 @@ private:
     bool publish_tf_ = true, output_enu_ = true, twist_in_body_ = true;
     bool imu_swap_xy_ = false, use_header_stamp_ = true, gnss_require_fix_ = true;
     int imu_rate_ = 200, path_max_size_ = 20000;
-    double imu_max_gap_ = 0.1, gnss_interval_ = 0, sync_delay_ = 0.1;
+    double imu_max_gap_ = 0.1, gnss_interval_ = 0, sync_delay_ = 0.1, wheelodom_max_gap_ = 0.5;
     double gnss_max_std_ = 10.0, path_interval_ = 0.2, output_interval_ = 0;
     double align_speed_ = 2.0, align_window_ = 1.0, align_yaw_std_ = 5.0 * D2R, level_max_speed_ = 0.5;
     double gyro_scale_ = 1.0, accel_scale_ = 1.0;
@@ -1138,6 +1210,11 @@ private:
     Eigen::Vector3d last_gyr_ = Eigen::Vector3d::Zero();
     Eigen::Vector3d last_acc_ = Eigen::Vector3d::Zero();
 
+    // 轮速计零阶保持状态 / wheel-odometer zero-order-hold state
+    bool has_wheelodom_          = false;
+    double last_wheelodom_speed_ = 0;
+    double last_wheelodom_time_  = 0;
+
     // 对齐状态 / alignment state
     bool has_level_ = false;
     std::deque<GNSS> gnsswin_;
@@ -1154,7 +1231,7 @@ private:
     long long gnss_lastbin_     = std::numeric_limits<long long>::min();
 
     // 统计 / statistics
-    long imu_count_ = 0, gnss_count_ = 0, epoch_count_ = 0, gap_count_ = 0;
+    long imu_count_ = 0, gnss_count_ = 0, wheelodom_count_ = 0, epoch_count_ = 0, gap_count_ = 0;
     long gnss_used_ = 0, gnss_late_ = 0, gnss_rejected_ = 0, gnss_decimated_ = 0, imu_bad_dt_ = 0;
 };
 

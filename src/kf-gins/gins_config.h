@@ -264,6 +264,45 @@ inline bool loadGinsOptions(YAML::Node &config, GINSOptions &options) {
         }
     }
 
+    // 轮速计(里程计)辅助: 观测车体系前向速度。开关是 odo，细项在 wheelodomoptions 下。
+    // 和 GNSS/IMU 同源的 IMU::wheelodomvel/wheelodomvalid 字段传入，不需要单独的数据文件路径。
+    // wheel-odometer aiding: observes the forward velocity in the vehicle frame. Master switch
+    // 'odo', sub-entries under 'wheelodomoptions'. Fed in through IMU::wheelodomvel/wheelodomvalid alongside the
+    // regular IMU data, so there is no separate file path to configure.
+    auto &wheelodomopt = options.wheelodomopt;
+    try {
+        wheelodomopt.enable = config["wheelodom"].as<bool>();
+    } catch (YAML::Exception &exception) {
+        wheelodomopt.enable = false;
+    }
+    if (wheelodomopt.enable) {
+        YAML::Node node = config["wheelodomoptions"];
+        if (node) {
+            if (node["std"]) {
+                wheelodomopt.std = node["std"].as<double>();
+            }
+            if (node["lever"]) {
+                vec1        = node["lever"].as<std::vector<double>>();
+                wheelodomopt.lever = Eigen::Vector3d(vec1.data());
+            }
+            if (node["mountyaw"]) {
+                wheelodomopt.mount_yaw = node["mountyaw"].as<double>() * D2R;
+            }
+            if (node["minspeed"]) {
+                wheelodomopt.min_speed = node["minspeed"].as<double>();
+            }
+            if (node["interval"]) {
+                wheelodomopt.interval = node["interval"].as<double>();
+            }
+            if (node["initscalestd"]) {
+                wheelodomopt.init_scale_std = node["initscalestd"].as<double>() * 1e-2;
+            }
+            if (node["scalestd"]) {
+                wheelodomopt.scale_std = node["scalestd"].as<double>() * 1e-2;
+            }
+        }
+    }
+
     return true;
 }
 

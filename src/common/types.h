@@ -45,7 +45,13 @@ typedef struct IMU {
     Vector3d dtheta;
     Vector3d dvel;
 
-    double odovel;
+    // 轮速计里程增量: 一个采样间隔内的行驶距离 [m] (轮速[m/s] * dt), 和 dtheta/dvel 同为
+    // 增量形式。没有轮速计时保持 0 且 wheelodomvalid = false, 完全不影响原有逻辑。
+    // odometer distance increment over this sampling interval [m] (wheel speed [m/s] * dt),
+    // in the same increment convention as dtheta/dvel. Without a wheel odometer this stays 0
+    // with wheelodomvalid = false and the original behaviour is unaffected.
+    double wheelodomvel;
+    bool wheelodomvalid = false;
 } IMU;
 
 typedef struct Pose {

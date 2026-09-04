@@ -56,7 +56,8 @@ public:
 
         // 增量形式
         if (columns_ > 7) {
-            imu_.odovel = data_[7] * imu_.dt;
+            imu_.wheelodomvel   = data_[7] * imu_.dt;
+            imu_.wheelodomvalid = true;
         }
 
         return imu_;

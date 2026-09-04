@@ -17,6 +17,13 @@
 
     <arg name="imu_topic"  default="/imu/data"/>
     <arg name="gnss_topic" default="/gnss/fix"/>
+    <!-- 轮速计话题(nav_msgs/Odometry, 取 twist.twist.linear.x 为车体系前向速度)。
+         留空则不接轮速。同时还需要在 config 的 yaml 里把 wheelodom 开关打开(wheelodom: true),
+         两个开关都打开轮速辅助才会真正生效 -->
+    <!-- wheel-odometer topic (nav_msgs/Odometry, twist.twist.linear.x is the forward speed in
+         the vehicle frame). Empty disables it. The 'wheelodom' switch in the yaml must also be set
+         to true -- both switches are needed for the aiding to actually run -->
+    <arg name="wheelodom_topic"  default=""/>
     <arg name="config"     default="$(find kf_gins_ros)/config/kf-gins-ros.yaml"/>
 
     <!-- IMU 原始数据的坐标系: flu(ROS 标准, 前左上) | frd(KF-GINS 原生, 前右下) | rfu(右前上) -->
@@ -36,6 +43,7 @@
         <param name="config"      value="$(arg config)"/>
         <param name="imu_topic"   value="$(arg imu_topic)"/>
         <param name="gnss_topic"  value="$(arg gnss_topic)"/>
+        <param name="wheelodom_topic"   value="$(arg wheelodom_topic)"/>
         
         <param name="tum_file" value="/mnt/nvme0n1p2/demo/id4_merged/eskf_traj.txt"/>
 

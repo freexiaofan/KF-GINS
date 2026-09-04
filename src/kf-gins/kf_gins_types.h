@@ -231,6 +231,112 @@ typedef struct NhcOptions {
 
 } NhcOptions;
 
+/**
+ * 轮速计(里程计)辅助配置。观测车体系前向速度，正好补上 NHC 留空的那个轴 ——
+ * NHC 只管横向/垂向速度为零，前向速度完全没有先验(见 NhcOptions 的说明)。
+ * GNSS 长时间失锁(隧道、地下车库)时，纯惯导+NHC 只能压住侧向漂移，位置误差仍随时间
+ * 累积；加上轮速的前向速度后，整个水平速度矢量被钉住，误差增长模式从"随时间"的惯性
+ * 递推变成"随里程 x 航向误差"的航位推算，是数量级上的改善。
+ *
+ * wheel-odometer aiding: observes the forward velocity in the vehicle frame, exactly the
+ * axis NhcOptions leaves unconstrained (the forward speed has no prior there). During a long
+ * GNSS outage (tunnel, underground), pure inertial + NHC only bounds the lateral drift while
+ * the along-track position error keeps growing with time; adding the odometer's forward
+ * velocity pins down the full horizontal velocity vector, turning inertial coasting into dead
+ * reckoning -- the error then grows with distance travelled x heading error instead of time,
+ * an order-of-magnitude improvement.
+ */
+typedef struct WheelOdomOptions {
+
+    // 总开关，对应配置文件中的 wheelodom。不写则默认关闭，此时滤波流程与原版完全一致，
+    // 轮速比例因子状态的协方差和过程噪声也钉死为0 (状态永远待在初值上，无副作用)。
+    // master switch, the 'wheelodom' entry in the config file. Absent means off and the filter
+    // behaves exactly as before; the scale-factor state's covariance and process noise are
+    // also pinned to 0 so it stays inert at its initial value.
+    bool enable = false;
+
+    // ---- 观测噪声 / measurement noise ----
+    // 前向速度观测标准差 [m/s]。经验起点: 主机厂CAN轮速一般有 0.02~0.05 m/s 的量化,
+    // 加上转弯时内外轮差速带来的滑移，给 0.15 m/s 是一个不算激进的起点，实测数据到手后
+    // 应按 EKF 新息重新调。
+    // forward velocity measurement std [m/s]. A reasonable starting point: automotive CAN
+    // wheel speed typically quantizes at 0.02~0.05 m/s, plus cornering slip between the inner
+    // and outer wheels; 0.15 m/s is not an aggressive default and should be retuned from the
+    // filter innovation once real data is available.
+    double std = 0.15;
+
+    // ---- 杆臂 / lever arm ----
+    // 里程计有效测量点相对IMU的杆臂，IMU坐标系(前右下)下的分量 [m]。
+    // 注意和 antlever/nhcopt.lever 不同: 前向速度观测对纵向(x)杆臂不敏感(轮速计和IMU
+    // 沿车身前后错开不影响测到的前向速度大小)，只有横向(y)/垂向(z)杆臂才会通过
+    // omega x lever 把转弯的偏航角速度、爬坡的俯仰角速度耦合进前向速度里，这里按
+    // NHC同样的思路把它折进观测噪声(见 wheelodomUpdate 实现)，不建对应的状态。
+    // 大多数安装横向/垂向偏移很小，不清楚时给 0 即可。
+    // lever arm from the IMU to the odometer's effective measurement point, in the IMU frame
+    // (forward-right-down) [m]. Unlike antlever/nhcopt.lever, the forward-velocity measurement
+    // is insensitive to the longitudinal (x) lever (a fore-aft offset along the vehicle body
+    // does not change the forward speed magnitude); only the lateral (y) / vertical (z) lever
+    // couples the yaw rate (cornering) / pitch rate (grade change) into the forward velocity
+    // via omega x lever. That coupling is folded into the measurement noise the same way NHC
+    // does it (see wheelodomUpdate), not modelled as its own state. Most installations have a
+    // negligible lateral/vertical offset; 0 is a safe default when unknown.
+    Eigen::Vector3d lever = {0, 0, 0};
+
+    // ---- 安装偏角 / mounting misalignment ----
+    // 里程计测速方向(车辆纵轴)相对IMU x轴绕IMU z轴的安装偏角 [rad]。车辆坐标系和IMU
+    // 一般不会精确对齐(标定误差、非刚性安装)，偏角会直接把侧向速度混进前向速度观测。
+    // 可观性弱、且这类安装误差变化极慢，这里不做在线估计，只做固定补偿: 用这个角度把
+    // 观测方向转回IMU系再送入EKF。没标定过时给0，标定出来再填。
+    // mounting yaw of the odometer's sensing direction (the vehicle's longitudinal axis)
+    // relative to the IMU x-axis, about the IMU z-axis [rad]. The vehicle frame and the IMU
+    // are rarely perfectly aligned (calibration error, non-rigid mounting), and a misalignment
+    // leaks lateral velocity straight into the forward-velocity measurement. This is weakly
+    // observable and changes extremely slowly, so it is not estimated online -- only a fixed
+    // compensation is applied: rotate the measurement direction back into the IMU frame by
+    // this angle before feeding the EKF. Use 0 until it has been calibrated.
+    double mount_yaw = 0;
+
+    // ---- 最小速度门限 / minimum speed gate ----
+    // 低于该速度不施加约束 [m/s]。和 nhcopt.min_speed 同样的道理: 停车和蠕行时轮速计
+    // 本身最不可信(启停冲击、原地打滑、编码器量化误差占比大)，这段交给 static_log 的
+    // ZUPT 处理即可。
+    // below this speed the update is not applied [m/s]. Same reasoning as nhcopt.min_speed:
+    // the wheel odometer itself is least trustworthy at a stop or while creeping (stop/start
+    // jerk, wheel spin in place, quantization error dominates); static_log's ZUPT already
+    // covers that regime.
+    double min_speed = 0.5;
+
+    // 施加间隔 [s]。约束误差(滑移、路面起伏)时间上强相关，逐历元当独立观测施加会让
+    // 滤波器过度自信；轮速计采样率通常也比IMU低得多，降频到位顺带省算力。
+    // application interval [s]. The measurement error (slip, road undulation) is strongly
+    // time-correlated, so applying it every epoch as an independent observation makes the
+    // filter overconfident; the wheel speed sensor's own rate is usually far below the IMU's,
+    // so decimating also saves compute for free.
+    double interval = 0.1;
+
+    // ---- 比例因子 / scale factor ----
+    // 轮速计"脉冲/转速 -> 速度"的换算系数会随胎压、胎面磨损、温度漂移，不能当常数，
+    // 建成一个EKF状态(一阶高斯-马尔科夫过程，复用 imunoise.corrtime 做相关时间: 胎压/
+    // 磨损同属小时量级的慢过程，没必要单独配一个相关时间)。
+    // 初始标准差 [-] (无量纲, 0.05 = 5%): 装车时标定过给小一点(1%量级)，没标定过给
+    // 大一点(5%量级，对应轮胎滚动半径几个百分点的不确定度)。
+    // the odometer's "pulse/RPM -> speed" conversion factor drifts with tyre pressure, tread
+    // wear and temperature and cannot be treated as constant, so it is modelled as an EKF
+    // state (a first-order Gauss-Markov process reusing imunoise.corrtime as the correlation
+    // time -- tyre pressure/wear drift is a slow, hours-scale process just like the IMU's,
+    // no need for a separate time constant).
+    // initial std [-] (unitless, 0.05 = 5%): use something around 1% if it was calibrated at
+    // install time, around 5% (a realistic uncertainty on the tyre rolling radius) if not.
+    double init_scale_std = 0.05;
+    // 比例因子过程噪声标准差 [-]，量级参考IMU比例因子(gsstd/asstd)对应的量级，给一个
+    // 很小的值即可，只是让状态能跟着胎压/温度的季节性变化缓慢漂移。
+    // process noise std of the scale factor [-], on the same small scale as the IMU's own
+    // scale-factor instability (gsstd/asstd) -- just enough for the state to slowly track
+    // seasonal tyre pressure/temperature drift.
+    double scale_std = 1e-4;
+
+} WheelOdomOptions;
+
 typedef struct GINSOptions {
 
     // 初始状态和状态标准差
@@ -253,6 +359,10 @@ typedef struct GINSOptions {
     // 非完整性约束参数
     // non-holonomic constraint parameters
     NhcOptions nhcopt;
+
+    // 轮速计辅助参数
+    // wheel-odometer aiding parameters
+    WheelOdomOptions wheelodomopt;
 
     void print_options() {
         std::cout << "---------------KF-GINS Options:---------------" << std::endl;
@@ -335,6 +445,19 @@ typedef struct GINSOptions {
             std::cout << '\t' << "- lever to rotation centre: " << nhcopt.lever << " [m] " << std::endl;
             std::cout << '\t' << "- min speed: " << nhcopt.min_speed << " [m/s], interval "
                       << nhcopt.interval << " [s] " << std::endl;
+        }
+
+        // 打印轮速计辅助参数
+        // print wheel-odometer aiding parameters
+        std::cout << " - Wheel-odometer aiding (odo): " << (wheelodomopt.enable ? "ON" : "OFF") << std::endl;
+        if (wheelodomopt.enable) {
+            std::cout << '\t' << "- forward vel std: " << wheelodomopt.std << " [m/s] " << std::endl;
+            std::cout << '\t' << "- lever arm: " << wheelodomopt.lever.transpose() << " [m], mount yaw: "
+                      << wheelodomopt.mount_yaw * R2D << " [deg] " << std::endl;
+            std::cout << '\t' << "- min speed: " << wheelodomopt.min_speed << " [m/s], interval " << wheelodomopt.interval
+                      << " [s] " << std::endl;
+            std::cout << '\t' << "- scale factor init std: " << wheelodomopt.init_scale_std * 1e2 << " [%], process std: "
+                      << wheelodomopt.scale_std * 1e2 << " [%] " << std::endl;
         }
 
         std::cout << std::endl;

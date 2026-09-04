@@ -57,6 +57,12 @@ GIEngine::GIEngine(GINSOptions &options) {
     Qc_.block(SASTD_ID, SASTD_ID, 3, 3) =
         2 / imunoise.corr_time * imunoise.accscale_std.cwiseProduct(imunoise.accscale_std).asDiagonal();
 
+    // 轮速计比例因子误差过程噪声。未开启wheelodom时钉死为0，状态永远待在初值(0)上，无副作用
+    // wheel-odometer scale factor process noise. Pinned to 0 while wheelodom is disabled, so the state
+    // stays inert at its initial value (0) with no side effect
+    Qc_(WHEELODOMSSTD_ID, WHEELODOMSSTD_ID) =
+        options_.wheelodomopt.enable ? 2 / imunoise.corr_time * options_.wheelodomopt.scale_std * options_.wheelodomopt.scale_std : 0.0;
+
     // 设置系统状态(位置、速度、姿态和IMU误差)初值和初始协方差
     // set initial state (position, velocity, attitude and IMU error) and covariance
     initialize(options_.initstate, options_.initstate_std);
@@ -89,6 +95,13 @@ void GIEngine::initialize(const NavState &initstate, const NavState &initstate_s
     Cov_.block(BA_ID, BA_ID, 3, 3)   = imuerror_std.accbias.cwiseProduct(imuerror_std.accbias).asDiagonal();
     Cov_.block(SG_ID, SG_ID, 3, 3)   = imuerror_std.gyrscale.cwiseProduct(imuerror_std.gyrscale).asDiagonal();
     Cov_.block(SA_ID, SA_ID, 3, 3)   = imuerror_std.accscale.cwiseProduct(imuerror_std.accscale).asDiagonal();
+
+    // 初始化轮速计比例因子误差及其协方差。未开启wheelodom时钉死为0，不引入额外自由度
+    // initialize the wheel-odometer scale factor error and its covariance. Pinned to 0 while odo
+    // is disabled, introducing no extra degree of freedom
+    wheelodomscale_              = 0;
+    Cov_(WHEELODOMS_ID, WHEELODOMS_ID) = options_.wheelodomopt.enable ? options_.wheelodomopt.init_scale_std * options_.wheelodomopt.init_scale_std
+                                                     : 0.0;
 }
 
 void GIEngine::restartAfterImuGap(const Eigen::Vector3d &blh, const Eigen::Vector3d &blh_std, double timestamp) {
@@ -104,7 +117,12 @@ void GIEngine::restartAfterImuGap(const Eigen::Vector3d &blh, const Eigen::Vecto
     NavState state_std = options_.initstate_std;
     state_std.pos      = blh_std;
 
+    // 轮速计比例因子同样是慢变量，initialize()会把它重置为0，重启后手动还原
+    // the odometer scale factor is likewise a slowly varying quantity; initialize() resets it to
+    // 0, so restore it by hand after the call
+    double preserved_odoscale = wheelodomscale_;
     initialize(state, state_std);
+    wheelodomscale_ = preserved_odoscale;
 
     timestamp_ = timestamp;
 
@@ -212,6 +230,21 @@ void GIEngine::newImuProcess() {
         nhctime_ = timestamp_;
         nhcUpdate();
         stateFeedback();
+    }
+
+    // 轮速计前向速度更新。静止时不施加: 轮速在启停冲击/原地打滑时最不可信，且这段已经
+    // 交给static_log的ZUPT/ZARU/ZIHR处理; 补上NHC故意留空的前向轴。
+    // wheel-odometer forward-velocity update; not applied while static, where the wheel speed is
+    // least trustworthy (stop/start jerk, wheel spin in place) and static_log's ZUPT/ZARU/ZIHR
+    // already covers that regime. Fills in the forward axis NHC deliberately leaves alone.
+    if (options_.wheelodomopt.enable && !isstatic_ && imucur_.wheelodomvalid && imucur_.dt > 0 &&
+        (timestamp_ - wheelodomtime_) >= options_.wheelodomopt.interval) {
+        double v_odo = imucur_.wheelodomvel / imucur_.dt;
+        if (v_odo > options_.wheelodomopt.min_speed) {
+            wheelodomtime_ = timestamp_;
+            wheelodomUpdate();
+            stateFeedback();
+        }
     }
 
     // 检查协方差矩阵对角线元素
@@ -347,6 +380,11 @@ void GIEngine::insPropagation(IMU &imupre, IMU &imucur) {
     F.block(SG_ID, SG_ID, 3, 3) = -1 / options_.imunoise.corr_time * Eigen::Matrix3d::Identity();
     F.block(SA_ID, SA_ID, 3, 3) = -1 / options_.imunoise.corr_time * Eigen::Matrix3d::Identity();
 
+    // 轮速计比例因子误差，同样建模成一阶高斯-马尔科夫过程，复用IMU误差的相关时间
+    // wheel-odometer scale factor error, likewise a first-order Gauss-Markov process reusing the
+    // IMU error correlation time
+    F(WHEELODOMS_ID, WHEELODOMS_ID) = -1 / options_.imunoise.corr_time;
+
     // 系统噪声驱动矩阵
     // system noise driven matrix
     G.block(V_ID, VRW_ID, 3, 3)    = pvapre_.att.cbn;
@@ -355,6 +393,7 @@ void GIEngine::insPropagation(IMU &imupre, IMU &imucur) {
     G.block(BA_ID, BASTD_ID, 3, 3) = Eigen::Matrix3d::Identity();
     G.block(SG_ID, SGSTD_ID, 3, 3) = Eigen::Matrix3d::Identity();
     G.block(SA_ID, SASTD_ID, 3, 3) = Eigen::Matrix3d::Identity();
+    G(WHEELODOMS_ID, WHEELODOMSSTD_ID)         = 1;
 
     // 状态转移矩阵
     // compute the state transition matrix
@@ -372,6 +411,10 @@ void GIEngine::insPropagation(IMU &imupre, IMU &imucur) {
         if (options_.staticopt.freeze_scale) {
             Qc.block(SGSTD_ID, SGSTD_ID, 3, 3).setZero();
             Qc.block(SASTD_ID, SASTD_ID, 3, 3).setZero();
+            // 静止时轮速计同样完全不可观(轮速本身就是0)，比例因子没有激励，一并冻结
+            // while static the wheel odometer is likewise fully unobservable (the wheel speed
+            // itself is 0), the scale factor gets no excitation either, freeze it as well
+            Qc(WHEELODOMSSTD_ID, WHEELODOMSSTD_ID) = 0.0;
         }
         if (options_.staticopt.freeze_bias) {
             Qc.block(BGSTD_ID, BGSTD_ID, 3, 3).setZero();
@@ -489,6 +532,61 @@ void GIEngine::nhcUpdate() {
         double ver_extra = opt.lever * omega[1];
         R(1, 1)          = opt.std[1] * opt.std[1] + ver_extra * ver_extra;
     }
+
+    EKFUpdate(dz, H, R);
+}
+
+void GIEngine::wheelodomUpdate() {
+
+    const auto &opt = options_.wheelodomopt;
+
+    // 里程计增量除以采样间隔还原成前向速度[m/s]，再用当前比例因子估计补偿。
+    // 比例因子口径和IMU零偏/比例因子一致("真值-估计")，所以用(1+wheelodomscale_)相除
+    // recover the forward speed [m/s] from the distance increment, then compensate it with the
+    // current scale-factor estimate. Same "truth - estimate" convention as the IMU bias/scale
+    // states, hence dividing by (1 + wheelodomscale_)
+    double v_raw  = imucur_.wheelodomvel / imucur_.dt;
+    double v_comp = v_raw / (1.0 + wheelodomscale_);
+
+    // 里程计测速方向在IMU系下的表示，只建模绕IMU z轴的安装偏角
+    // the odometer's sensing direction expressed in the IMU frame, modelling only the mounting
+    // yaw about the IMU z-axis
+    Eigen::Vector3d d_b(cos(opt.mount_yaw), sin(opt.mount_yaw), 0.0);
+
+    Eigen::Matrix3d cnb  = pvacur_.att.cbn.transpose();
+    Eigen::Vector3d v_b  = cnb * pvacur_.vel;
+    double v_pred        = d_b.dot(v_b);
+
+    // 观测模型: v_pred = d_b^T*Cnb*v_n。对误差状态求导，速度误差和失准角都进来，
+    // 和nhcUpdate的h_v/h_phi是同一个推导，只是投影到d_b方向上
+    // measurement model v_pred = d_b^T*Cnb*v_n; differentiating w.r.t. the error states brings in
+    // the same velocity-error / misalignment terms as nhcUpdate's h_v/h_phi, projected onto d_b
+    Eigen::RowVector3d h_v   = d_b.transpose() * cnb;
+    Eigen::RowVector3d h_phi = -d_b.transpose() * cnb * Rotation::skewSymmetric(pvacur_.vel);
+
+    // 比例因子误差状态的系数: 对 v_comp = v_raw/(1+wheelodomscale_hat) 在当前估计附近线性化，
+    // 用当前补偿值本身近似系数(和F里Cbn*diag(accel)是同一手法: 用测量值本身做系数)
+    // coefficient of the scale-factor error state: linearizing v_comp = v_raw/(1+wheelodomscale_hat)
+    // around the current estimate, using the compensated value itself as the coefficient -- the
+    // same trick as Cbn*diag(accel) in F
+    double h_wheelodoms = -v_comp;
+
+    // 杆臂效应折进观测噪声: 横向/垂向杆臂在转弯/俯仰时会在里程计测点产生真实的前向速度分量
+    // omega x lever，这不是观测被违反，是约束本身在这个位置不精确成立(和nhcUpdate同思路)
+    // fold the lever-arm effect into the measurement noise: a lateral/vertical lever produces a
+    // genuine forward-velocity component omega x lever at the odometer's location while cornering
+    // or pitching -- the measurement is not being violated, the assumption just does not hold
+    // exactly there (same treatment as nhcUpdate)
+    Eigen::Vector3d omega = imucur_.dtheta / imucur_.dt;
+    double lever_extra    = opt.lever.z() * omega.y() - opt.lever.y() * omega.z();
+
+    Eigen::MatrixXd dz(1, 1), H(1, Cov_.rows()), R(1, 1);
+    H.setZero();
+    dz(0, 0)                 = v_pred - v_comp;
+    H.block(0, V_ID, 1, 3)   = h_v;
+    H.block(0, PHI_ID, 1, 3) = h_phi;
+    H(0, WHEELODOMS_ID)            = h_wheelodoms;
+    R(0, 0)                  = opt.std * opt.std + lever_extra * lever_extra;
 
     EKFUpdate(dz, H, R);
 }
@@ -752,6 +850,10 @@ void GIEngine::stateFeedback() {
     imuerror_.gyrscale += vectemp;
     vectemp = dx_.block(SA_ID, 0, 3, 1);
     imuerror_.accscale += vectemp;
+
+    // 轮速计比例因子误差反馈
+    // wheel-odometer scale factor error feedback
+    wheelodomscale_ += dx_(WHEELODOMS_ID, 0);
 
     // 误差状态反馈到系统状态后,将误差状态清零
     // set 'dx' to zero after feedback error state to system state
