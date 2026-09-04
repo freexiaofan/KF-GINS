@@ -174,6 +174,27 @@ inline bool loadGinsOptions(YAML::Node &config, GINSOptions &options) {
     }
     options.antlever = Eigen::Vector3d(vec1.data());
 
+    // GNSS天线杆臂在线估计开关。默认关闭，行为与原版完全一致；打开后需要同时给出
+    // antleverstd(初始标准差)，作为EKF状态和antlever初值一起估计
+    // GNSS antenna leverarm online estimation switch. Off by default, identical to the original
+    // behaviour; when on, antleverstd (initial std) must also be given, and the leverarm is
+    // estimated as an EKF state starting from the antlever value above
+    try {
+        options.antlever_est = config["antlever_est"].as<bool>();
+    } catch (YAML::Exception &exception) {
+        options.antlever_est = false;
+    }
+    if (options.antlever_est) {
+        try {
+            vec1 = config["antleverstd"].as<std::vector<double>>();
+        } catch (YAML::Exception &exception) {
+            std::cout << "Failed when loading configuration. Please check antenna leverarm std (antleverstd)!"
+                      << std::endl;
+            return false;
+        }
+        options.antlever_std = Eigen::Vector3d(vec1.data());
+    }
+
     // 静止约束(ZUPT/ZARU/ZIHR + 静止期冻结不可观状态)。总开关是 static_log，
     // 不写则默认关闭，此时滤波流程与原版完全一致。
     // 子项都在 staticconstraint 下，缺省则用 StaticOptions 里的默认值(已按实测IMU定过)。

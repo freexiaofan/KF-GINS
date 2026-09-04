@@ -31,7 +31,7 @@ initaccscale: [ 0, 0, 0 ]   # [ppm]
 
 # 初始状态标准差。位置那一项在 motion/static 对齐下会被第一个 GNSS 的标准差覆盖，
 # 航向会被 ~align_yaw_std 覆盖(差分速度定的航向没有 yaml 里手填的那么准)
-initposstd: [ 1.0, 1.0, 2.0 ]     # 北 东 地 [m]
+initposstd: [ 0.20, 0.20, 0.30 ]     # 北 东 地 [m]
 initvelstd: [ 0.5, 0.5, 0.5 ]     # 北 东 地 [m/s]
 initattstd: [ 1.0, 1.0, 10.0 ]    # 横滚 俯仰 航向 [deg]
 
@@ -50,7 +50,24 @@ imunoise:
 
 # GNSS天线相位中心在IMU坐标系(前右下)下的位置 [m]
 # 这一项填错等于给位置观测加一个常值偏差, 装车之后量一下, 别留 [0,0,0]
-antlever: [ 0.0, 1.50, 0.0 ]
+# 作为在线估计(antlever_est)的初值使用，量得越准估计收敛越快，量不准也没关系，
+# 交给EKF慢慢修正
+antlever: [ 0.0 , 0.027 , 0.0]
+
+# 是否把上面的杆臂当作EKF状态在线估计，而不是固定常量。默认关闭，行为和原版完全一致。
+# 打开后杆臂会随GNSS位置观测被持续修正，但只有姿态发生变化(转弯、上下坡)时才可观 ——
+# 一直匀速直线行驶或长时间静止，估计值会原地不动，这是正常现象，不代表没生效。
+# whether to estimate the antenna leverarm above online instead of treating it as a fixed
+# constant. Off by default (identical behaviour to the original). Once on, the leverarm is
+# continuously corrected by the GNSS position observation, but it is only observable while the
+# attitude changes (turning, climbing/descending grade) -- during long straight or stationary
+# stretches the estimate simply sits still, which is expected, not a sign it stopped working.
+antlever_est: true
+
+# 杆臂估计的初始标准差, IMU坐标系(前右下) [m]。只在antlever_est为true时使用，决定EKF
+# 一开始允许估计值偏离上面antlever初值多少。给的杆臂不确信就给大一点(如0.5~1.0m)，
+# 已经量得比较准就给小一点(如0.1~0.2m)，别设成0(等于禁用估计)。
+antleverstd: [ 0.5, 0.3, 0.5 ]
 
 # IMU丢数判定阈值 [s]。超过该间隔认为IMU有空洞, 该历元跳过不滤波并用GNSS重启滤波器
 imumaxgap: 0.1

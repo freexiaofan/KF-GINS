@@ -352,6 +352,28 @@ typedef struct GINSOptions {
     // install parameters
     Eigen::Vector3d antlever = {0, 0, 0};
 
+    // 是否把GNSS天线杆臂当作EKF状态在线估计。默认关闭，此时行为与原版完全一致
+    // (杆臂作为固定常量直接用于gnssUpdate，不引入额外自由度)。
+    // 杆臂只有载体姿态变化时才可观(参考antenna_pos的H_phi推导：不同航向/姿态下
+    // 杆臂投影到导航系的方向不同，GNSS位置新息才能把杆臂误差和位置误差分开)，
+    // 静止或长时间匀速直线行驶时是不可观的，估计值会原地不动，不会发散。
+    // whether to estimate the GNSS antenna leverarm online as an EKF state. Off by default,
+    // in which case behaviour is identical to the original (the leverarm is used as a fixed
+    // constant in gnssUpdate, adding no extra degree of freedom).
+    // The leverarm is observable only while the attitude varies (see the H_phi derivation for
+    // antenna_pos: at different headings/attitudes the leverarm projects differently into the
+    // nav frame, letting the GNSS position innovation separate leverarm error from position
+    // error); while static or driving straight at constant speed it is unobservable and the
+    // estimate simply stays put rather than diverging.
+    bool antlever_est = false;
+
+    // 杆臂估计的初始标准差，IMU坐标系(前右下) [m]。只在antlever_est为true时使用，
+    // 决定了EKF一开始允许杆臂偏离antlever初值多少；不需要时留空即可(antlever_est=false)。
+    // initial std of the leverarm estimate, IMU frame (forward-right-down) [m]. Used only when
+    // antlever_est is true; bounds how far the EKF is allowed to move away from the antlever
+    // initial value. Leave unset when antlever_est is false.
+    Eigen::Vector3d antlever_std = {0, 0, 0};
+
     // 静止约束参数
     // static constraint parameters
     StaticOptions staticopt;
@@ -415,7 +437,11 @@ typedef struct GINSOptions {
 
         // 打印GNSS天线杆臂
         // print GNSS antenna leverarm
-        std::cout << " - Antenna leverarm: " << antlever.transpose() << " [m] " << std::endl;
+        std::cout << " - Antenna leverarm: " << antlever.transpose() << " [m], online estimate: "
+                  << (antlever_est ? "ON (std " + std::to_string(antlever_std.x()) + " " +
+                                          std::to_string(antlever_std.y()) + " " + std::to_string(antlever_std.z()) + " m)"
+                                   : "OFF")
+                  << std::endl;
 
         // 打印静止约束参数
         // print static constraint parameters

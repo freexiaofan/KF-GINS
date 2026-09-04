@@ -102,6 +102,18 @@ void GIEngine::initialize(const NavState &initstate, const NavState &initstate_s
     wheelodomscale_              = 0;
     Cov_(WHEELODOMS_ID, WHEELODOMS_ID) = options_.wheelodomopt.enable ? options_.wheelodomopt.init_scale_std * options_.wheelodomopt.init_scale_std
                                                      : 0.0;
+
+    // 初始化GNSS天线杆臂估计及其协方差。未开启antlever_est时钉死为0，杆臂在gnssUpdate里
+    // 恒等于配置的antlever初值，不引入额外自由度
+    // initialize the GNSS antenna leverarm estimate and its covariance. Pinned to 0 while
+    // antlever_est is disabled, so the leverarm used in gnssUpdate stays exactly at the
+    // configured antlever value, introducing no extra degree of freedom
+    antlever_ = options_.antlever;
+    Cov_.block(LEVER_ID, LEVER_ID, 3, 3).setZero();
+    if (options_.antlever_est) {
+        Cov_.block(LEVER_ID, LEVER_ID, 3, 3) =
+            options_.antlever_std.cwiseProduct(options_.antlever_std).asDiagonal();
+    }
 }
 
 void GIEngine::restartAfterImuGap(const Eigen::Vector3d &blh, const Eigen::Vector3d &blh_std, double timestamp) {
@@ -117,12 +129,15 @@ void GIEngine::restartAfterImuGap(const Eigen::Vector3d &blh, const Eigen::Vecto
     NavState state_std = options_.initstate_std;
     state_std.pos      = blh_std;
 
-    // 轮速计比例因子同样是慢变量，initialize()会把它重置为0，重启后手动还原
-    // the odometer scale factor is likewise a slowly varying quantity; initialize() resets it to
-    // 0, so restore it by hand after the call
-    double preserved_odoscale = wheelodomscale_;
+    // 轮速计比例因子和GNSS天线杆臂同样是慢变量(杆臂近乎常量)，initialize()会把它们重置到
+    // 初值，重启后手动还原
+    // the odometer scale factor and the GNSS antenna leverarm are likewise slowly varying (the
+    // leverarm is near-constant); initialize() resets them, so restore them by hand after the call
+    double preserved_odoscale         = wheelodomscale_;
+    Eigen::Vector3d preserved_antlever = antlever_;
     initialize(state, state_std);
     wheelodomscale_ = preserved_odoscale;
+    antlever_        = preserved_antlever;
 
     timestamp_ = timestamp;
 
@@ -385,6 +400,17 @@ void GIEngine::insPropagation(IMU &imupre, IMU &imucur) {
     // IMU error correlation time
     F(WHEELODOMS_ID, WHEELODOMS_ID) = -1 / options_.imunoise.corr_time;
 
+    // GNSS天线杆臂误差没有对应的F/G/Qc项: 它是装车后固定不变的物理量，不是随机游走或
+    // 高斯-马尔科夫过程，建模成"随机常量"最合适 —— F块留零、不接入G，Phi对应块自然是单位阵，
+    // Qc对应块也是零(Qc_在构造函数里setZero后从未写过LEVER_ID块)，估计值只在gnssUpdate里
+    // 被观测新息改变，历元传播之间保持不变
+    // the GNSS antenna leverarm error has no F/G/Qc term: it is a fixed physical quantity that does
+    // not change once mounted, not a random walk or Gauss-Markov process, so "random constant" is
+    // the right model -- the F block stays zero and is not wired into G, so the corresponding Phi
+    // block is the identity and the corresponding Qc block is zero (Qc_ is zero-initialized in the
+    // constructor and its LEVER_ID block is never written). The estimate only moves when gnssUpdate
+    // applies a measurement innovation, staying put between epochs.
+
     // 系统噪声驱动矩阵
     // system noise driven matrix
     G.block(V_ID, VRW_ID, 3, 3)    = pvapre_.att.cbn;
@@ -434,13 +460,16 @@ void GIEngine::insPropagation(IMU &imupre, IMU &imucur) {
 
 void GIEngine::gnssUpdate(GNSS &gnssdata) {
 
-    // IMU位置转到GNSS天线相位中心位置
-    // convert IMU position to GNSS antenna phase center position
+    // IMU位置转到GNSS天线相位中心位置。用antlever_(当前杆臂估计)而不是options_.antlever，
+    // antlever_est关闭时两者恒相等，开启时antlever_会被gnssUpdate自己的观测持续修正
+    // convert IMU position to GNSS antenna phase center position. Uses antlever_ (the current
+    // leverarm estimate) rather than options_.antlever -- the two are always equal while
+    // antlever_est is off, and antlever_ gets continuously corrected by gnssUpdate itself once on
     Eigen::Vector3d antenna_pos;
     Eigen::Matrix3d Dr, Dr_inv;
     Dr_inv      = Earth::DRi(pvacur_.pos);
     Dr          = Earth::DR(pvacur_.pos);
-    antenna_pos = pvacur_.pos + Dr_inv * pvacur_.att.cbn * options_.antlever;
+    antenna_pos = pvacur_.pos + Dr_inv * pvacur_.att.cbn * antlever_;
 
     // GNSS位置测量新息
     // compute GNSS position innovation
@@ -449,11 +478,25 @@ void GIEngine::gnssUpdate(GNSS &gnssdata) {
 
     // 构造GNSS位置观测矩阵
     // construct GNSS position measurement matrix
+    //
+    // 杆臂误差项的推导: antenna_pos_hat = pos_hat + Dr_inv*Cbn_hat*lever_hat，把lever_hat =
+    // lever_true + dlever(和位置/速度/姿态同样的"估计-真值"约定)代入并线性化，多出的一项是
+    // Cbn_hat*dlever，所以H在LEVER_ID块直接是当前姿态阵Cbn(和F.block(V_ID,BA_ID)=Cbn用的是
+    // 同一个近似: 用估计值本身做线性化系数)。antlever_est关闭时该列对应的协方差恒为0，这一列
+    // 乘出来的卡尔曼增益也恒为0，不影响其它状态。
+    // derivation of the leverarm-error term: antenna_pos_hat = pos_hat + Dr_inv*Cbn_hat*lever_hat.
+    // Substituting lever_hat = lever_true + dlever (same "estimate - truth" convention as
+    // position/velocity/attitude) and linearizing leaves an extra Cbn_hat*dlever term, so H's
+    // LEVER_ID block is simply the current attitude matrix Cbn (the same trick as
+    // F.block(V_ID,BA_ID)=Cbn: use the estimate itself as the linearization coefficient). While
+    // antlever_est is off the covariance for that column is always 0, so the resulting Kalman
+    // gain column is always 0 and no other state is affected.
     Eigen::MatrixXd H_gnsspos;
     H_gnsspos.resize(3, Cov_.rows());
     H_gnsspos.setZero();
-    H_gnsspos.block(0, P_ID, 3, 3)   = Eigen::Matrix3d::Identity();
-    H_gnsspos.block(0, PHI_ID, 3, 3) = Rotation::skewSymmetric(pvacur_.att.cbn * options_.antlever);
+    H_gnsspos.block(0, P_ID, 3, 3)     = Eigen::Matrix3d::Identity();
+    H_gnsspos.block(0, PHI_ID, 3, 3)   = Rotation::skewSymmetric(pvacur_.att.cbn * antlever_);
+    H_gnsspos.block(0, LEVER_ID, 3, 3) = pvacur_.att.cbn;
 
     // 记录位置新息，静止约束用它作为ZUPT的准入条件
     // keep the position innovation, the static constraints use it as the ZUPT admission test
@@ -854,6 +897,14 @@ void GIEngine::stateFeedback() {
     // 轮速计比例因子误差反馈
     // wheel-odometer scale factor error feedback
     wheelodomscale_ += dx_(WHEELODOMS_ID, 0);
+
+    // GNSS天线杆臂误差反馈。口径和位置/速度/姿态一致("估计-真值")，所以用"-="，
+    // 不是像零偏/比例因子那样的"+="(见gnssUpdate里H_lever的推导)
+    // GNSS antenna leverarm error feedback. Same "estimate - truth" convention as
+    // position/velocity/attitude, hence '-=' rather than the '+=' used for the bias/scale states
+    // (see the H_lever derivation in gnssUpdate)
+    vectemp = dx_.block(LEVER_ID, 0, 3, 1);
+    antlever_ -= vectemp;
 
     // 误差状态反馈到系统状态后,将误差状态清零
     // set 'dx' to zero after feedback error state to system state

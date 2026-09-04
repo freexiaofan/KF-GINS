@@ -176,6 +176,16 @@ public:
         return wheelodomscale_;
     }
 
+    /**
+     * @brief 当前估计的GNSS天线杆臂，IMU坐标系(前右下) [m]，仅供日志/调试查看;
+     *        antlever_est未开启时恒为配置里的antlever初值
+     *        current estimated GNSS antenna leverarm, IMU frame (forward-right-down) [m], for
+     *        logging/debugging only; stays at the configured antlever value while antlever_est is off
+     * */
+    Eigen::Vector3d getAntennaLeverArm() const {
+        return antlever_;
+    }
+
 private:
     /**
      * @brief 初始化系统状态和协方差
@@ -385,12 +395,32 @@ private:
     // the time the odometer update was last applied
     double wheelodomtime_ = 0;
 
-    const int RANK      = 22;
+    // 当前估计的GNSS天线杆臂, IMU坐标系(前右下) [m], 口径和位置/速度/姿态一致("估计-真值",
+    // 见gnssUpdate的H_phi/H_lever推导和stateFeedback里的"-="反馈)。antlever_est未开启时
+    // 恒等于options_.antlever, 对应的协方差和过程噪声也钉死为0, 不引入额外自由度
+    // current estimated GNSS antenna leverarm, IMU frame (forward-right-down) [m], same
+    // "estimate - truth" convention as position/velocity/attitude (see the H_phi/H_lever
+    // derivation in gnssUpdate and the '-=' feedback in stateFeedback). Stays equal to
+    // options_.antlever while antlever_est is disabled, with its covariance and process noise
+    // pinned to 0, introducing no extra degree of freedom
+    Eigen::Vector3d antlever_ = Eigen::Vector3d::Zero();
+
+    const int RANK      = 25;
     const int NOISERANK = 19;
 
     // 状态ID和噪声ID
     // state ID and noise ID
-    enum StateID { P_ID = 0, V_ID = 3, PHI_ID = 6, BG_ID = 9, BA_ID = 12, SG_ID = 15, SA_ID = 18, WHEELODOMS_ID = 21 };
+    enum StateID {
+        P_ID          = 0,
+        V_ID          = 3,
+        PHI_ID        = 6,
+        BG_ID         = 9,
+        BA_ID         = 12,
+        SG_ID         = 15,
+        SA_ID         = 18,
+        LEVER_ID      = 21,
+        WHEELODOMS_ID = 24
+    };
     enum NoiseID {
         VRW_ID    = 0,
         ARW_ID    = 3,

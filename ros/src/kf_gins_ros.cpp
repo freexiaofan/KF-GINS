@@ -139,6 +139,34 @@ public:
         return ok_;
     }
 
+    /**
+     * @brief 节点退出前打印最终估计结果(零偏/比例因子/杆臂等慢变量)。这些量在reportTimer里
+     *        每5秒也会打印一次，但混在滚动日志里不好找，退出时单独摘出来打一遍
+     *        print the final estimate of the slowly-varying states (bias/scale/leverarm) right
+     *        before the node exits. reportTimer already logs them every 5 s, but that scrolls by;
+     *        this pulls them out once at shutdown so they are easy to find
+     * */
+    void printFinalSummary() const {
+        if (!engine_) {
+            ROS_WARN("KF-GINS never aligned, no final estimate to report.");
+            return;
+        }
+        NavState nav = engine_->getNavState();
+        ROS_INFO("KF-GINS final estimate @ t = %.3f s:", engine_->timestamp());
+        ROS_INFO("  gyro bias : %.3f %.3f %.3f deg/h", nav.imuerror.gyrbias.x() * R2D * 3600,
+                 nav.imuerror.gyrbias.y() * R2D * 3600, nav.imuerror.gyrbias.z() * R2D * 3600);
+        ROS_INFO("  accel bias: %.3f %.3f %.3f mGal", nav.imuerror.accbias.x() * 1e5, nav.imuerror.accbias.y() * 1e5,
+                 nav.imuerror.accbias.z() * 1e5);
+        if (options_.wheelodomopt.enable) {
+            ROS_INFO("  wheelodom scale: %.3f %%", engine_->getWheelOdomScale() * 1e2);
+        }
+        if (options_.antlever_est) {
+            Eigen::Vector3d lever = engine_->getAntennaLeverArm();
+            ROS_INFO("  antenna leverarm: %.3f %.3f %.3f m  (configured antlever was %.3f %.3f %.3f m)", lever.x(),
+                     lever.y(), lever.z(), options_.antlever.x(), options_.antlever.y(), options_.antlever.z());
+        }
+    }
+
 private:
     // ========================================================================
     // 参数 / parameters
@@ -166,6 +194,25 @@ private:
         pnh_.param<bool>("publish_tf", publish_tf_, true);
         pnh_.param<bool>("output_enu", output_enu_, true);
         pnh_.param<bool>("twist_in_body", twist_in_body_, true);
+        // 默认发布IMU中心的位姿(滤波状态本身)。
+        // 打开后改发GNSS天线相位中心的位姿
+        // (state.pos经杆臂换算过去，用的是当前杆臂估计，杆臂在线估计开着时会跟着一起收敛)，
+        // 这样输出轨迹的每一时刻(包括高程)都和原始GNSS天线报的是同一个物理点，
+        // 不再夹带杆臂本身的常值偏移和随姿态变化的投影。
+        // by default the published pose is the IMU centre (the filter state itself). When on,
+        // the published pose is instead the GNSS antenna phase centre (state.pos translated by
+        // the current leverarm estimate -- which itself keeps converging if antlever_est is on),
+        // so the output trajectory (height included) tracks the very same physical point the raw
+        // GNSS antenna reports, instead of carrying the leverarm's constant offset and its
+        // attitude-dependent projection.
+        pnh_.param<bool>("publish_at_antenna", publish_at_antenna_, false);
+        // X/Y还是相对对齐原点的局部坐标(经纬度没法直接塞进pose.position)，但Z换成绝对大地高，
+        // 不再是"从对齐点爬升了多少"，而是和GNSS本身报的高程同一个数, 换运行、换原点都不会变
+        // X/Y stay local coordinates about the alignment origin (lat/lon cannot be stuffed into
+        // pose.position directly), but Z is switched to the absolute geodetic height -- no longer
+        // "climbed how much since alignment", but the same number GNSS itself reports, unaffected
+        // by which run or which alignment point was used
+        pnh_.param<bool>("publish_absolute_z", publish_absolute_z_, false);
         pnh_.param<double>("path_interval", path_interval_, 0.2);
         pnh_.param<int>("path_max_size", path_max_size_, 20000);
         pnh_.param<double>("output_interval", output_interval_, 0.0);
@@ -954,10 +1001,26 @@ private:
         ros::Time stamp;
         stamp.fromSec(engine_->timestamp());
 
+        Eigen::Matrix3d cbn = Rotation::euler2matrix(nav.euler); // 载体(前右下) -> 导航(北东地)
+
+        // 发布的绝对位置: 默认是滤波状态本身(IMU中心)，publish_at_antenna时换算到GNSS天线
+        // 相位中心，用的是当前杆臂估计(antlever_est关闭时就是配置的antlever常量)。换算之后
+        // 无论是这里的局部坐标还是下面fix话题的绝对坐标，每一时刻(含高程)都对应原始GNSS
+        // 天线的同一个物理点，不再夹带杆臂本身的偏移
+        // absolute position to publish: the filter state itself (IMU centre) by default; with
+        // publish_at_antenna, translated to the GNSS antenna phase centre using the current
+        // leverarm estimate (the configured antlever constant when antlever_est is off). After
+        // this both the local coordinates below and the fix topic's absolute coordinates track
+        // the same physical point the raw GNSS antenna reports at every instant (height included),
+        // no longer carrying the leverarm's own offset
+        Eigen::Vector3d pos_geo = nav.pos;
+        if (publish_at_antenna_) {
+            pos_geo += Earth::DRi(nav.pos) * cbn * engine_->getAntennaLeverArm();
+        }
+
         // 位置: 大地坐标 -> 以对齐点为原点的局部北东地
         // position: geodetic -> local north-east-down about the alignment point
-        Eigen::Vector3d ned = Earth::global2local(origin_blh_, nav.pos);
-        Eigen::Matrix3d cbn = Rotation::euler2matrix(nav.euler); // 载体(前右下) -> 导航(北东地)
+        Eigen::Vector3d ned = Earth::global2local(origin_blh_, pos_geo);
 
         // 本历元的角速度估计, 用于 twist.angular。滤波器不直接给出它, 用喂进去的增量
         // 减掉估出来的陀螺零偏
@@ -989,11 +1052,23 @@ private:
             Pvel                    = E * Pvel * E.transpose();
             Patt                    = E * Patt * E.transpose();
         }
+
+        // 把Z换成绝对大地高。global2local求的局部Z是"相对对齐点爬升了多少"，这里直接拿
+        // pos_geo[2](大地高，米，和fix话题、和GNSS本身的高程是同一个数)覆盖掉，
+        // ENU下Up为正号直接赋值，NED下Down为正号要取负号
+        // switch Z to the absolute geodetic height. The local Z from global2local is "how much
+        // climbed since alignment"; overwrite it directly with pos_geo[2] (geodetic height in
+        // metres, the same number as the fix topic and GNSS itself) -- ENU's Up is positive so
+        // assign directly, NED's Down is positive so negate
+        if (publish_absolute_z_) {
+            pos_out[2] = output_enu_ ? pos_geo[2] : -pos_geo[2];
+        }
         Eigen::Quaterniond q(rot_out);
         q.normalize();
 
         nav_msgs::Odometry odom;
-        odom.header.stamp    = stamp;
+        odom.header.stamp    = ros::Time::now();
+        // odom.header.stamp    = stamp;
         odom.header.frame_id = world_frame_;
         odom.child_frame_id  = body_frame_;
 
@@ -1074,9 +1149,9 @@ private:
             fix.header.frame_id = body_frame_;
             fix.status.status   = sensor_msgs::NavSatStatus::STATUS_FIX;
             fix.status.service  = sensor_msgs::NavSatStatus::SERVICE_GPS;
-            fix.latitude        = nav.pos[0] * R2D;
-            fix.longitude       = nav.pos[1] * R2D;
-            fix.altitude        = nav.pos[2];
+            fix.latitude        = pos_geo[0] * R2D;
+            fix.longitude       = pos_geo[1] * R2D;
+            fix.altitude        = pos_geo[2];
             // NavSatFix 的协方差固定是 ENU 顺序 / the NavSatFix covariance is always ENU-ordered
             Eigen::Matrix3d Penu = nedToEnu() * P.block(0, 0, 3, 3) * nedToEnu().transpose();
             for (int i = 0; i < 3; i++) {
@@ -1161,13 +1236,25 @@ private:
                           ", scale " + std::to_string(engine_->getWheelOdomScale() * 1e2) + "%";
         }
 
+        // 在线杆臂估计。要收敛需要姿态变化(转弯/上下坡)，长时间直线行驶时会原地不动，
+        // 不代表估计出了问题
+        // online leverarm estimate; converging needs attitude excitation (turning, grade changes),
+        // it will simply sit still during long straight driving -- that is not a sign of trouble
+        std::string leverarm_report;
+        if (options_.antlever_est) {
+            Eigen::Vector3d lever = engine_->getAntennaLeverArm();
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), " | lever %.3f %.3f %.3f m", lever.x(), lever.y(), lever.z());
+            leverarm_report = buf;
+        }
+
         ROS_INFO("KF-GINS t = %.3f | %ld epochs @ %.1f Hz, gnss used %ld / recv %ld (late %ld, rejected %ld, "
                  "decimated %ld) | pos std %.2f %.2f %.2f m | yaw %.2f deg (std %.2f) | %s%ld imu gap(s), "
-                 "%ld bad imu dt%s",
+                 "%ld bad imu dt%s%s",
                  engine_->timestamp(), epoch_count_, measured_rate, gnss_used_, gnss_count_, gnss_late_,
                  gnss_rejected_, gnss_decimated_, std::sqrt(P(0, 0)), std::sqrt(P(1, 1)), std::sqrt(P(2, 2)),
                  nav.euler[2] * R2D, std::sqrt(P(8, 8)) * R2D, engine_->isStatic() ? "STATIC | " : "", gap_count_,
-                 imu_bad_dt_, wheelodom_report.c_str());
+                 imu_bad_dt_, wheelodom_report.c_str(), leverarm_report.c_str());
     }
 
     // ========================================================================
@@ -1186,7 +1273,8 @@ private:
     std::string tum_file_;
     std::ofstream tum_ofs_;
     bool trapezoid_ = true;
-    bool publish_tf_ = true, output_enu_ = true, twist_in_body_ = true;
+    bool publish_tf_ = true, output_enu_ = true, twist_in_body_ = true, publish_at_antenna_ = false,
+         publish_absolute_z_ = false;
     bool imu_swap_xy_ = false, use_header_stamp_ = true, gnss_require_fix_ = true;
     int imu_rate_ = 200, path_max_size_ = 20000;
     double imu_max_gap_ = 0.1, gnss_interval_ = 0, sync_delay_ = 0.1, wheelodom_max_gap_ = 0.5;
@@ -1250,5 +1338,10 @@ int main(int argc, char **argv) {
     // single-threaded spinner: the callbacks are serialised, so the filter state needs no lock and
     // the processing order matches the offline version
     ros::spin();
+
+    // ros::spin()在收到SIGINT(Ctrl+C)或节点被kill时返回，退出前打印一次最终估计结果
+    // ros::spin() returns on SIGINT (Ctrl+C) or when the node is killed; print the final
+    // estimate once before exiting
+    node.printFinalSummary();
     return 0;
 }
