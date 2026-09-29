@@ -271,6 +271,49 @@ public:
 
         return enwn(rmn, global, vel);
     }
+
+    /* BLH (经纬高)转UTM坐标 
+       输入: blh - [纬度(弧度), 经度(弧度), 高度(m)]
+       输出: [UTM_E(m), UTM_N(m), height(m), zone] */
+    static Eigen::Vector4d blh2utm(const Vector3d &blh) {
+        double lat = blh[0];  // 弧度
+        double lon = blh[1];  // 弧度
+        double height = blh[2];
+        
+        // 确定UTM zone (1-60)
+        int zone = static_cast<int>((lon * 180.0 / M_PI + 180.0) / 6.0) + 1;
+        double lon0 = (zone - 1) * 6.0 - 180.0 + 3.0; // 中央子午线,度
+        double lon0_rad = lon0 * M_PI / 180.0;
+        
+        const double k0 = 0.9996;  // UTM缩放因子
+        const double false_easting = 500000.0;
+        const double false_northing = 0.0;
+        
+        double e2 = WGS84_E1;
+        double e_prime2 = WGS84_E2;
+        
+        double N = RN(lat);
+        double T = tan(lat) * tan(lat);
+        double C = e_prime2 * cos(lat) * cos(lat);
+        double A = cos(lat) * (lon - lon0_rad);
+        
+        // 计算M (子午线收敛)
+        double M = WGS84_RA * ((1 - e2/4 - 3*e2*e2/64 - 5*e2*e2*e2/256) * lat
+                   - (3*e2/8 + 3*e2*e2/32 - 45*e2*e2*e2/1024) * sin(2*lat)
+                   + (15*e2*e2/256 - 45*e2*e2*e2/1024) * sin(4*lat)
+                   - (35*e2*e2*e2/3072) * sin(6*lat));
+        
+        // 计算UTM坐标
+        double easting = k0 * N * (A + A*A*A/6 * (1 - T + C) 
+                        + A*A*A*A*A/120 * (1 - 18*T + T*T + 72*C - 58*e_prime2))
+                        + false_easting;
+        
+        double northing = k0 * (M + N * tan(lat) * (A*A/2 + A*A*A*A/24 * (5 - T + 9*C + 4*C*C)
+                        + A*A*A*A*A*A/720 * (61 - 58*T + T*T + 600*C - 330*e_prime2)))
+                        + false_northing;
+        
+        return {easting, northing, height, static_cast<double>(zone)};
+    }
 };
 
 #endif // EARTH_H

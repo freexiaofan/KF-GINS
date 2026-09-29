@@ -189,7 +189,7 @@ private:
         // treated as unavailable for this IMU epoch (wheelodomvalid=false), so a long-stale speed value
         // never gets used as the forward-velocity constraint.
         pnh_.param<double>("wheelodom_max_gap", wheelodom_max_gap_, 0.5);
-        pnh_.param<std::string>("world_frame", world_frame_, "odom");
+        pnh_.param<std::string>("world_frame", world_frame_, "utm");
         pnh_.param<std::string>("body_frame", body_frame_, "imu_link");
         pnh_.param<bool>("publish_tf", publish_tf_, true);
         pnh_.param<bool>("output_enu", output_enu_, true);
@@ -868,8 +868,12 @@ private:
 
         levelwin_.clear();
         gnsswin_.clear();
-        ROS_INFO("KF-GINS filter started at t = %.3f, origin = %.9f deg, %.9f deg, %.3f m", time, pos[0] * R2D,
-                 pos[1] * R2D, pos[2]);
+        
+        // 计算UTM坐标
+        Eigen::Vector4d utm = Earth::blh2utm(pos);
+        ROS_INFO("KF-GINS filter started at t = %.3f, origin = %.9f deg, %.9f deg, %.3f m | UTM Zone %d: E=%.1f m, N=%.1f m, Height=%.1f m",
+                 time, pos[0] * R2D, pos[1] * R2D, pos[2],
+                 static_cast<int>(utm[3]), utm[0], utm[1], utm[2]);
         return true;
     }
 
